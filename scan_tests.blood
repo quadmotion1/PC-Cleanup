@@ -1,0 +1,105 @@
+/// The rules that decide what may be listed.
+namespace cleanup
+
+fn entry(name: str, attr: u32) -> Entry { Entry { name: name.clone(), attr, size: 1, written: 0 } }
+
+test "windows, programs, games and app data are protected" {
+    for n in ["Windows", "Program Files", "Program Files (x86)", "ProgramData", "AppData", "SteamLibrary", "$$Recycle.Bin", "WindowsApps", ".git"] {
+        assert is_protected_name(n)
+    }
+    for n in ["Downloads", "Movies", "Windows Cleanup App", "Projects"] { assert !is_protected_name(n) }
+}
+
+test "is_under matches whole folder names only" {
+    assert is_under("L:\\Downloads\\a.zip", "L:\\downloads")
+    assert is_under("L:\\Downloads", "L:\\Downloads")
+    assert !is_under("L:\\Downloads2\\a.zip", "L:\\Downloads")
+    assert !is_under("L:\\x", "")
+}
+
+test "links and cloud files are left alone" {
+    assert is_link_or_cloud(0x410u32)
+    assert is_link_or_cloud(0x400020u32)
+    assert !is_link_or_cloud(0x20u32)
+}
+
+test "a unity project offers only Library" {
+    let (project, caches) = project_caches("D:\\Game", [entry("Assets", 16), entry("ProjectSettings", 16), entry("Library", 16), entry("Intermediate", 16)])
+    assert project
+    assert caches.len() == 1
+    assert caches[0].path == "D:\\Game\\Library"
+}
+
+test "a folder called Library or node_modules alone is not a cache" {
+    let (project, caches) = project_caches("D:\\Books", [entry("Library", 16), entry("Intermediate", 16), entry("node_modules", 16)])
+    assert !project
+    assert caches.is_empty()
+}
+
+test "programs are recognised by their exe or dll" {
+    assert is_program_folder([entry("readme.txt", 32), entry("Game.EXE", 32)])
+    assert !is_program_folder([entry("movie.mp4", 32), entry("folder.exe", 16)])
+}
+
+test "the copy outside Downloads stays, then the oldest" {
+    let a = FileRec { path: "D:\\a", size: 1, written: 9, download: false }
+    let b = FileRec { path: "L:\\Downloads\\a", size: 1, written: 1, download: true }
+    let c = FileRec { path: "E:\\a", size: 1, written: 5, download: false }
+    assert better_to_keep(a, b)
+    assert !better_to_keep(b, a)
+    assert better_to_keep(c, a)
+}
+
+test "names survive the trip through UTF-16" {
+    for s in ["plain", "Tiny café", "春夏秋冬", "emoji 😀.mp4"] { assert from_wide(wide(s)) == .Some(s.clone()) }
+    assert from_wide([0xD800u16, 65u16, 0u16]) is .None
+}
+
+test "sizes, names and ages" {
+    assert human(1_610_612_736) == "1.5 GB"
+    assert human(52_428_800) == "50 MB"
+    assert base_name("C:\\x\\y.zip") == "y.zip"
+    assert join("C:\\", "x") == "C:\\x"
+    assert age_days(10 * DAY, 3 * DAY) == 7
+    assert age_days(1, 5) == 0
+}
+
+test "caches are known by their exact names" {
+    assert !cache_by_name("D:\\UnrealCache\\Common\\DerivedDataCache").1.is_empty()
+    assert !cache_by_name("D:\\Tools\\cache\\pip\\http-v2").1.is_empty()
+    assert !cache_by_name("D:\\AE\\Disk Cache - MyPC.noindex").1.is_empty()
+    for p in ["D:\\Cache", "D:\\http-v2", "D:\\UnrealCache\\Common\\Zen", "D:\\Disk Cache - notes"] { assert cache_by_name(p).1.is_empty() }
+}
+
+test "parts of software are never offered" {
+    for n in ["libembree4.so.4.3.3", "libxul.so", "Twixtor_64.aex", "pakchunk40.ucas", "gow2.PSARC"] { assert is_program_part(n) }
+    for n in ["movie.mp4", "ubuntu.iso", "dragon.stl"] { assert !is_program_part(n) }
+    assert is_program_folder([entry("Engine", 16), entry("FortniteGame", 16)])
+    assert is_protected_name("node_modules") && is_protected_name("ModrinthAppdata")
+}
+
+test "drive letters map to drive bits" {
+    assert drive_bit("A:") == 1u32
+    assert drive_bit("c:\\x") == 4u32
+    assert drive_bit("Z:\\") == 0x0200_0000u32
+    assert drive_bit("\\\\server\\x") == 0u32
+    assert drive_root(3) == "D:\\"
+}
+
+test "folder sizes add up to the top" {
+    let n: Vec<Node> = [Node { name: "PC", path: "", parent: 0 }, Node { name: "a", path: "", parent: 0, size: 1 }, Node { name: "b", path: "", parent: 1, size: 2 }, Node { name: "c", path: "", parent: 0, size: 4 }]
+    add_up(mut n)
+    assert n[1].size == 3
+    assert n[0].size == 7
+}
+
+test "only caches count as safe" {
+    assert Kind.Cache.is_safe() && Kind.DevCache.is_safe()
+    assert !Kind.Duplicate.is_safe() && !Kind.Download.is_safe() && !Kind.Large.is_safe()
+}
+
+test "tile colours" {
+    assert category("Videos", true, .Other) == .Media
+    assert category("ubuntu.ISO", false, .Download) == .Archive
+    assert category("notes", true, .Code) == .Code
+}

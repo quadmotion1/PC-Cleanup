@@ -1,0 +1,253 @@
+/// The Win32 calls the app uses, plus small wrappers that take and return Blood strings.
+namespace cleanup
+
+@repr(C) @derive(Copy)
+pub struct WndClass { size: u32 = 80, style: u32 = 0, proc: u64, cls_extra: i32 = 0, wnd_extra: i32 = 0, instance: u64, icon: u64, cursor: u64, background: u64, menu: u64 = 0, name: u64, icon_small: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Msg { hwnd: u64 = 0, message: u32 = 0, pad: u32 = 0, wparam: u64 = 0, lparam: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, private: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Rect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct FindData { attr: u32, created: [u32; 2], accessed: [u32; 2], written: [u32; 2], size_hi: u32, size_lo: u32, r0: u32, r1: u32, name: [u16; 260], alt: [u16; 14] }
+
+@repr(C) @derive(Copy)
+pub struct AttrData { attr: u32 = 0, created: [u32; 2] = [0u32; 2], accessed: [u32; 2] = [0u32; 2], written: [u32; 2] = [0u32; 2], size_hi: u32 = 0, size_lo: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct HandleInfo { attr: u32 = 0, created: [u32; 2] = [0u32; 2], accessed: [u32; 2] = [0u32; 2], written: [u32; 2] = [0u32; 2], volume: u32 = 0, size_hi: u32 = 0, size_lo: u32 = 0, links: u32 = 0, index_hi: u32 = 0, index_lo: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct ShFileOp { hwnd: u64 = 0, func: u32 = 0, pad: u32 = 0, from: u64 = 0, to: u64 = 0, flags: u16 = 0, pad2: u16 = 0, aborted: i32 = 0, mappings: u64 = 0, title: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+@repr(C) @derive(Copy)
+pub struct Paint { dc: u64 = 0, erase: i32 = 0, rect: Rect = Rect {}, restore: i32 = 0, inc: i32 = 0, reserved: [u8; 32] = [0u8; 32] }
+
+@repr(C) @derive(Copy)
+pub struct Size { w: i32 = 0, h: i32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct GdipInput { version: u32 = 1, pad: u32 = 0, callback: u64 = 0, no_thread: i32 = 0, no_codecs: i32 = 0 }
+
+pub extern service ProcSym {
+    @c_symbol("cleanup_wndproc") fn entry() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+pub extern service Win {
+    fn register(c: WndClass) -> u16 = "RegisterClassExW"
+    fn create(ex: u32, @ptr cls: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn def_proc(h: u64, m: u32, w: u64, l: i64) -> i64 = "DefWindowProcW"
+    fn destroy(h: u64) -> i32 = "DestroyWindow"
+    fn show(h: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn update(h: u64) -> i32 = "UpdateWindow"
+    fn get_message(mut m: Msg, h: u64, lo: u32, hi: u32) -> i32 = "GetMessageW"
+    fn peek_message(mut m: Msg, h: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn translate(m: Msg) -> i32 = "TranslateMessage"
+    fn dispatch(m: Msg) -> i64 = "DispatchMessageW"
+    fn post(h: u64, m: u32, w: u64, l: i64) -> i32 = "PostMessageW"
+    fn set_text(h: u64, @ptr text: [u16]) -> i32 = "SetWindowTextW"
+    fn client_rect(h: u64, mut r: Rect) -> i32 = "GetClientRect"
+    fn invalidate(h: u64, r: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn key_state(vk: i32) -> i16 = "GetKeyState"
+    fn load_cursor(inst: u64, id: u64) -> u64 = "LoadCursorW"
+    fn load_icon(inst: u64, id: u64) -> u64 = "LoadIconW"
+    fn dpi() -> u32 = "GetDpiForSystem"
+    fn metric(i: i32) -> i32 = "GetSystemMetrics"
+    fn message_box(h: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW"
+    fn create_font(h: i32, w: i32, esc: i32, ori: i32, weight: i32, italic: u32, under: u32, strike: u32, charset: u32, out_prec: u32, clip: u32, quality: u32, pitch: u32, @ptr face: [u16]) -> u64 = "CreateFontW"
+
+    fn set_long(h: u64, i: i32, v: u64) -> u64 = "SetWindowLongPtrW"
+    fn get_long(h: u64, i: i32) -> u64 = "GetWindowLongPtrW"
+    fn begin_paint(h: u64, mut p: Paint) -> u64 = "BeginPaint"
+    fn end_paint(h: u64, p: Paint) -> i32 = "EndPaint"
+    fn get_dc(h: u64) -> u64 = "GetDC"
+    fn release_dc(h: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn memory_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn bitmap(dc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap"
+    fn select(dc: u64, obj: u64) -> u64 = "SelectObject"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+    fn bit_blt(dc: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, op: u32) -> i32 = "BitBlt"
+    fn text_color(dc: u64, c: u32) -> u32 = "SetTextColor"
+    fn bk_mode(dc: u64, m: i32) -> i32 = "SetBkMode"
+    fn draw_text(dc: u64, @ptr s: [u16], n: i32, mut r: Rect, flags: u32) -> i32 = "DrawTextW"
+    fn text_size(dc: u64, @ptr s: [u16], n: i32, mut z: Size) -> i32 = "GetTextExtentPoint32W"
+
+    fn gdip_start(mut token: u64, i: GdipInput, out: u64) -> i32 = "GdiplusStartup"
+    fn gdip_graphics(dc: u64, mut g: u64) -> i32 = "GdipCreateFromHDC"
+    fn gdip_delete_graphics(g: u64) -> i32 = "GdipDeleteGraphics"
+    fn gdip_smooth(g: u64, mode: i32) -> i32 = "GdipSetSmoothingMode"
+    fn gdip_flush(g: u64, mode: i32) -> i32 = "GdipFlush"
+    fn gdip_path(fill: i32, mut p: u64) -> i32 = "GdipCreatePath"
+    fn gdip_delete_path(p: u64) -> i32 = "GdipDeletePath"
+    fn gdip_arc(p: u64, x: f32, y: f32, w: f32, h: f32, from: f32, sweep: f32) -> i32 = "GdipAddPathArc"
+    fn gdip_close(p: u64) -> i32 = "GdipClosePathFigure"
+    fn gdip_brush(argb: u32, mut b: u64) -> i32 = "GdipCreateSolidFill"
+    fn gdip_delete_brush(b: u64) -> i32 = "GdipDeleteBrush"
+    fn gdip_pen(argb: u32, width: f32, unit: i32, mut p: u64) -> i32 = "GdipCreatePen1"
+    fn gdip_delete_pen(p: u64) -> i32 = "GdipDeletePen"
+    fn gdip_fill_path(g: u64, b: u64, p: u64) -> i32 = "GdipFillPath"
+    fn gdip_draw_path(g: u64, pen: u64, p: u64) -> i32 = "GdipDrawPath"
+    fn gdip_line(g: u64, pen: u64, x1: f32, y1: f32, x2: f32, y2: f32) -> i32 = "GdipDrawLine"
+    fn gdip_clip(g: u64, p: u64, mode: i32) -> i32 = "GdipSetClipPath"
+    fn gdip_no_clip(g: u64) -> i32 = "GdipResetClip"
+
+    fn find_first(@ptr path: [u16], level: i32, mut d: FindData, op: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn find_next(h: u64, mut d: FindData) -> i32 = "FindNextFileW"
+    fn find_close(h: u64) -> i32 = "FindClose"
+    fn create_file(@ptr path: [u16], access: u32, share: u32, sec: u64, disp: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, over: u64) -> i32 = "ReadFile"
+    fn seek(h: u64, at: i64, new_at: u64, method: u32) -> i32 = "SetFilePointerEx"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn handle_info(h: u64, mut i: HandleInfo) -> i32 = "GetFileInformationByHandle"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn set_attributes(@ptr path: [u16], attr: u32) -> i32 = "SetFileAttributesW"
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
+    fn attributes_ex(@ptr path: [u16], level: i32, mut d: AttrData) -> i32 = "GetFileAttributesExW"
+    fn final_path(h: u64, @ptr mut buf: [u16], n: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    fn drives() -> u32 = "GetLogicalDrives"
+    fn free_space(@ptr root: [u16], mut free: u64, mut total: u64, all_free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn env(@ptr name: [u16], @ptr mut buf: [u16], n: u32) -> u32 = "GetEnvironmentVariableW"
+    fn long_path(@ptr path: [u16], @ptr mut buf: [u16], n: u32) -> u32 = "GetLongPathNameW"
+    fn system_time(mut t: u64) = "GetSystemTimeAsFileTime"
+    fn ticks() -> u64 = "GetTickCount64"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+
+    fn alloc(flags: u32, n: u64) -> u64 = "LocalAlloc"
+    fn free(p: u64) -> u64 = "LocalFree"
+    fn copy_in(dst: u64, @ptr src: [u16], n: u64) = "RtlMoveMemory"
+    fn copy_out(@ptr mut dst: [u16], src: u64, n: u64) = "RtlMoveMemory"
+    fn same_bytes(@ptr a: [u8], @ptr b: [u8], n: u64) -> u64 = "RtlCompareMemory"
+    fn wide_len(p: u64) -> i32 = "lstrlenW"
+    fn task_free(p: u64) = "CoTaskMemFree"
+
+    fn sh_file_op(mut op: ShFileOp) -> i32 = "SHFileOperationW"
+    fn empty_bin(h: u64, root: u64, flags: u32) -> i32 = "SHEmptyRecycleBinW"
+    fn known_folder(id: Guid, flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath"
+    fn shell_execute(h: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW"
+}
+
+pub const NO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// `s` as UTF-16 with a trailing NUL.
+pub fn wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len() + 2)
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 0x10000u32 {
+            out.push(u.to_u16())
+        } else {
+            let v = u - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// UTF-16 up to the first NUL. `.None` for a name that is not valid UTF-16: the app then
+/// leaves that file alone, because it could not name it again exactly.
+pub fn from_wide(w: [u16]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let n = w.len()
+    let i: u64 = 0
+    while i < n && w[i] != 0u16 {
+        let u = w[i].to_u32()
+        let cp = u
+        if u >= 0xD800u32 && u < 0xE000u32 {
+            if u >= 0xDC00u32 || i + 1 >= n { return .None }
+            let lo = w[i + 1].to_u32()
+            if lo < 0xDC00u32 || lo >= 0xE000u32 { return .None }
+            cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+            i += 1
+        }
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp < 0x10000u32 {
+            out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        i += 1
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+/// A NUL-terminated UTF-16 copy on the Windows heap, for structs that hold a text pointer.
+/// `extra` more zero bytes follow (`SHFileOperationW` wants a double NUL). Free with `Win.free`.
+pub fn c_text(s: str, extra: u64) -> u64 needs { Win } {
+    let w = wide(s)
+    let p = Win.alloc(0x40u32, w.len() * 2 + extra)
+    assert p != 0
+    Win.copy_in(p, w, w.len() * 2)
+    p
+}
+
+/// The `\\?\` form, which lifts the 260-character path limit.
+pub fn long(path: str) -> Vec<u16> { wide("\\\\?\\$path") }
+
+pub fn env_var(name: str) -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let n = Win.env(wide(name), mut buf, 4096u32)
+    if n == 0u32 || n >= 4096u32 { return "" }
+    from_wide(buf) ?? ""
+}
+
+/// `path` with any `NAME~1` short parts spelled out, so paths compare equal.
+pub fn full_name(path: str) -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let n = Win.long_path(wide(path), mut buf, 4096u32)
+    if n == 0u32 || n >= 4096u32 { return path.clone() }
+    from_wide(buf) ?? path.clone()
+}
+
+/// Where `path` really is once links in its parent folders are followed.
+pub fn real_path(path: str) -> str needs { Win } {
+    // FILE_FLAG_BACKUP_SEMANTICS opens a folder
+    let h = Win.create_file(long(path), 0u32, 7u32, 0, 3u32, 0x0200_0000u32, 0)
+    if h == NO_HANDLE { return path.clone() }
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let n = Win.final_path(h, mut buf, 4096u32, 0u32)
+    let _ = Win.close(h)
+    if n == 0u32 || n >= 4096u32 { return path.clone() }
+    let p = from_wide(buf) ?? ""
+    // "\\?\C:\..." is a local disk; anything else (a network share) keeps its own name
+    if p.len() > 6 && p.starts_with("\\\\?\\") && p.byte(5) == ':' { p[4..p.len()].clone() } else { path.clone() }
+}
+
+/// The user's real Downloads folder, even when it was moved to another drive.
+pub fn downloads_folder() -> str needs { Win } {
+    known_folder(Guid { a: 0x374DE290u32, b: 0x123Fu16, c: 0x4565u16, d: [0x91u8, 0x64u8, 0x39u8, 0xC4u8, 0x92u8, 0x5Eu8, 0x46u8, 0x7Bu8] })
+}
+
+/// One of the folders Windows knows by id, or "".
+pub fn known_folder(id: Guid) -> str needs { Win } {
+    let p: u64 = 0
+    let hr = Win.known_folder(id, 0u32, 0, mut p)
+    if hr != 0i32 || p == 0 { return "" }
+    let n = Win.wide_len(p).to_u64()
+    let buf: Vec<u16> = Vec.filled(n + 1, 0u16)
+    Win.copy_out(mut buf, p, n * 2)
+    Win.task_free(p)
+    from_wide(buf) ?? ""
+}
+
+pub fn exists(path: str) -> bool needs { Win } { Win.attributes(long(path)) != 0xFFFF_FFFFu32 }
+
+pub fn filetime(t: [u32; 2]) -> u64 { (t[1].to_u64() << 32) | t[0].to_u64() }

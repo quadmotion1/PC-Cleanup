@@ -1,0 +1,547 @@
+/// PC Cleanup Setup: a wizard that installs, updates and uninstalls the app for one user, so it
+/// never needs administrator rights. The app itself is a resource inside this program.
+///
+/// Installing copies this program next to the app as Uninstall.exe. A program cannot delete
+/// itself while it runs, so uninstalling continues from a copy in the Temp folder.
+namespace cleanup
+
+const APP: str = "PC Cleanup"
+const APP_EXE: str = "PC Cleanup.exe"
+const UNINSTALL_EXE: str = "Uninstall.exe"
+const VERSION: str = "1.0.0"
+const REG_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PC Cleanup"
+const HKCU: u64 = 0xFFFF_FFFF_8000_0001u64
+const RED: u32 = 0xFFC62828
+
+@repr(C) @derive(Copy)
+pub struct BrowseInfo { owner: u64 = 0, root: u64 = 0, name: u64 = 0, title: u64 = 0, flags: u32 = 0, pad: u32 = 0, callback: u64 = 0, param: u64 = 0, image: i32 = 0, pad2: i32 = 0 }
+
+pub extern service Sys {
+    fn write_raw(h: u64, data: u64, n: u32, mut done: u32, over: u64) -> i32 = "WriteFile"
+    fn write(h: u64, @ptr data: [u8], n: u32, mut done: u32, over: u64) -> i32 = "WriteFile"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn make_dirs(h: u64, @ptr path: [u16], sec: u64) -> i32 = "SHCreateDirectoryExW"
+    fn own_path(module: u64, @ptr mut buf: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+    fn sleep(ms: u32) = "Sleep"
+    fn find_resource(module: u64, name: u64, kind: u64) -> u64 = "FindResourceW"
+    fn load_resource(module: u64, r: u64) -> u64 = "LoadResource"
+    fn lock_resource(r: u64) -> u64 = "LockResource"
+    fn resource_size(module: u64, r: u64) -> u32 = "SizeofResource"
+    fn load_image(inst: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn reg_create(root: u64, @ptr sub: [u16], r: u32, cls: u64, opt: u32, access: u32, sec: u64, mut key: u64, disp: u64) -> i32 = "RegCreateKeyExW"
+    fn reg_text(key: u64, @ptr name: [u16], r: u32, kind: u32, @ptr data: [u16], n: u32) -> i32 = "RegSetValueExW"
+    fn reg_number(key: u64, @ptr name: [u16], r: u32, kind: u32, mut data: u32, n: u32) -> i32 = "RegSetValueExW"
+    fn reg_read(root: u64, @ptr sub: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut buf: [u16], mut n: u32) -> i32 = "RegGetValueW"
+    fn reg_close(key: u64) -> i32 = "RegCloseKey"
+    fn reg_delete(root: u64, @ptr sub: [u16]) -> i32 = "RegDeleteTreeW"
+    fn browse(mut b: BrowseInfo) -> u64 = "SHBrowseForFolderW"
+    fn browse_path(item: u64, @ptr mut buf: [u16]) -> i32 = "SHGetPathFromIDListW"
+    fn com_start(r: u64, mode: u32) -> i32 = "CoInitializeEx"
+    fn com_create(cls: Guid, outer: u64, ctx: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn peek(mut out: u64, from: u64, n: u64) = "RtlMoveMemory"
+}
+
+/// Methods of Windows' shortcut object, called through its method table.
+pub extern service Com {
+    @indirect fn query(f: u64, this: u64, iid: Guid, mut out: u64) -> i32
+    @indirect fn set_text(f: u64, this: u64, @ptr s: [u16]) -> i32
+    @indirect fn save(f: u64, this: u64, @ptr path: [u16], remember: i32) -> i32
+    @indirect fn load(f: u64, this: u64, @ptr path: [u16], mode: u32) -> i32
+    @indirect fn get_path(f: u64, this: u64, @ptr mut buf: [u16], n: i32, info: u64, flags: u32) -> i32
+    @indirect fn release(f: u64, this: u64) -> u32
+}
+
+@derive(Copy, Eq)
+enum Page { Welcome, Options, Done, Remove, Removed }
+
+@derive(Copy, Eq)
+enum Press { None, Next, Back, Browse, Desktop, StartMenu, Launch, Cancel }
+
+@derive(Copy)
+struct Spot { area: Box, press: Press }
+
+struct Wizard {
+    window: u64 = 0
+    dc: u64 = 0
+    dpi: i32 = 96
+    icon: u64 = 0
+    fonts: Vec<u64> = []
+    spots: Vec<Spot> = []
+    hover: Press = .None
+    focus: Press = .None
+    page: Page = .Welcome
+    dir: str = ""
+    /// The app is already installed, so this run replaces it.
+    update: bool = false
+    desktop: bool = true
+    start_menu: bool = true
+    launch: bool = true
+    error: str = ""
+}
+
+const W: i32 = 560
+const H: i32 = 420
+
+/// The folder to install into: always one of the app's own, so uninstalling never meets
+/// somebody else's files.
+fn install_folder(chosen: str) -> str {
+    let c = if chosen.ends_with("\\") { chosen[0..chosen.len() - 1].clone() } else { chosen.clone() }
+    if c.lower().ends_with("\\pc cleanup") { c } else { "$c\\$APP" }
+}
+
+test "the app always gets a folder of its own" {
+    assert install_folder("D:\\") == "D:\\PC Cleanup"
+    assert install_folder("D:\\Tools") == "D:\\Tools\\PC Cleanup"
+    assert install_folder("D:\\Tools\\pc cleanup\\") == "D:\\Tools\\pc cleanup"
+}
+
+fn own_path() -> str needs { Sys } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let n = Sys.own_path(0, mut buf, 4096u32)
+    if n == 0u32 || n >= 4096u32 { return "" }
+    from_wide(buf) ?? ""
+}
+
+fn installed_folder() -> str needs { Sys } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let n = 8190u32
+    if Sys.reg_read(HKCU, wide(REG_KEY), wide("InstallLocation"), 2u32, 0, mut buf, mut n) != 0i32 { return "" }
+    from_wide(buf) ?? ""
+}
+
+fn desktop_link() -> str needs { Win } {
+    let d = known_folder(Guid { a: 0xB4BFCC3Au32, b: 0xDB2Cu16, c: 0x424Cu16, d: [0xB0u8, 0x29u8, 0x7Fu8, 0xE9u8, 0x9Au8, 0x87u8, 0xC6u8, 0x41u8] })
+    if d.is_empty() { "" } else { "$d\\$APP.lnk" }
+}
+
+fn start_link() -> str needs { Win } {
+    let d = known_folder(Guid { a: 0xA77F5D77u32, b: 0x2E2Bu16, c: 0x44C3u16, d: [0xA6u8, 0xA2u8, 0xABu8, 0xA6u8, 0x01u8, 0x05u8, 0x4Au8, 0x51u8] })
+    if d.is_empty() { "" } else { "$d\\$APP.lnk" }
+}
+
+/// Puts a finished new file in place of the old one in one step, so a failed update leaves the
+/// old version working.
+fn swap_in(fresh: str, path: str, written: bool) -> bool needs { Win, Sys } {
+    // REPLACE_EXISTING | WRITE_THROUGH
+    if written && Sys.move_file(long(fresh), long(path), 9u32) != 0i32 { return true }
+    let _ = Win.delete_file(long(fresh))
+    false
+}
+
+/// Writes the bundled app to `path`.
+fn unpack_app(path: str) -> bool needs { Win, Sys } {
+    let r = Sys.find_resource(0, 10, 10)
+    if r == 0 { return false }
+    let data = Sys.lock_resource(Sys.load_resource(0, r))
+    let n = Sys.resource_size(0, r)
+    if data == 0 || n == 0u32 { return false }
+    let fresh = "$path.new"
+    let h = Win.create_file(long(fresh), 0x4000_0000u32, 0u32, 0, 2u32, 0x80u32, 0)
+    if h == NO_HANDLE { return false }
+    let done = 0u32
+    let ok = Sys.write_raw(h, data, n, mut done, 0) != 0i32 && done == n
+    let _ = Win.close(h)
+    swap_in(fresh, path, ok)
+}
+
+/// Copies this program to `path`.
+fn copy_self(path: str) -> bool needs { Win, Sys } {
+    let from = Win.create_file(long(own_path()), 0x8000_0000u32, 1u32, 0, 3u32, 0u32, 0)
+    if from == NO_HANDLE { return false }
+    let fresh = "$path.new"
+    let to = Win.create_file(long(fresh), 0x4000_0000u32, 0u32, 0, 2u32, 0x80u32, 0)
+    if to == NO_HANDLE {
+        let _ = Win.close(from)
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let ok = true
+    while ok {
+        let got = 0u32
+        let done = 0u32
+        ok = Win.read_file(from, mut buf, 65536u32, mut got, 0) != 0i32
+        if !ok || got == 0u32 { break }
+        ok = Sys.write(to, buf, got, mut done, 0) != 0i32 && done == got
+    }
+    let _ = Win.close(from)
+    let _ = Win.close(to)
+    swap_in(fresh, path, ok)
+}
+
+/// The address of method `i` of a COM object.
+fn method(obj: u64, i: u64) -> u64 needs { Sys } {
+    let table: u64 = 0
+    Sys.peek(mut table, obj, 8)
+    let f: u64 = 0
+    Sys.peek(mut f, table + i * 8, 8)
+    f
+}
+
+fn com_id(a: u32) -> Guid { Guid { a, b: 0u16, c: 0u16, d: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] } }
+
+/// Creates (or replaces) a shortcut to `target`.
+fn make_link(path: str, target: str, dir: str) -> bool needs { Sys, Com } {
+    if path.is_empty() { return false }
+    let link: u64 = 0
+    if Sys.com_create(com_id(0x21401u32), 0, 1u32, com_id(0x214F9u32), mut link) != 0i32 || link == 0 { return false }
+    let file: u64 = 0
+    let ok = Com.set_text(method(link, 20), link, wide(target)) == 0i32 // SetPath
+    ok = ok && Com.set_text(method(link, 9), link, wide(dir)) == 0i32 // SetWorkingDirectory
+    ok = ok && Com.set_text(method(link, 7), link, wide("Find and remove files you no longer need")) == 0i32 // SetDescription
+    ok = ok && Com.query(method(link, 0), link, com_id(0x10Bu32), mut file) == 0i32 && file != 0 // IPersistFile
+    if ok {
+        ok = Com.save(method(file, 6), file, wide(path), 1) == 0i32
+        let _ = Com.release(method(file, 2), file)
+    }
+    let _ = Com.release(method(link, 2), link)
+    ok
+}
+
+/// Where a shortcut points, or "".
+fn link_target(path: str) -> str needs { Sys, Com } {
+    if path.is_empty() { return "" }
+    let link: u64 = 0
+    if Sys.com_create(com_id(0x21401u32), 0, 1u32, com_id(0x214F9u32), mut link) != 0i32 || link == 0 { return "" }
+    let file: u64 = 0
+    let buf: Vec<u16> = Vec.filled(1024, 0u16)
+    if Com.query(method(link, 0), link, com_id(0x10Bu32), mut file) == 0i32 && file != 0 {
+        // SLGP_RAWPATH: as stored
+        if Com.load(method(file, 5), file, wide(path), 0u32) == 0i32 { let _ = Com.get_path(method(link, 3), link, mut buf, 1024, 0, 4u32) }
+        let _ = Com.release(method(file, 2), file)
+    }
+    let _ = Com.release(method(link, 2), link)
+    from_wide(buf) ?? ""
+}
+
+/// True for a shortcut to the app installed in `dir`. One with the same name that points
+/// anywhere else belongs to the user and is never deleted.
+fn is_our_link(path: str, dir: str) -> bool needs { Sys, Com } { link_target(path).lower() == "$dir\\$APP_EXE".lower() }
+
+fn drop_link(path: str, dir: str) needs { Win, Sys, Com } { if is_our_link(path, dir) { let _ = Win.delete_file(long(path)) } }
+
+test "a shortcut is deleted only when it points to the installed app" {
+    provide { std.Unsafe, Win, Sys, Com } {
+        let _ = Sys.com_start(0, 2u32)
+        assert desktop_link().ends_with("\\PC Cleanup.lnk") && start_link().ends_with("\\PC Cleanup.lnk")
+        let link = "${env_var("TEMP")}\\pc-cleanup-test-${Win.ticks()}.lnk"
+        assert make_link(link, "C:\\Mine\\PC Cleanup.exe", "C:\\Mine")
+        assert link_target(link) == "C:\\Mine\\PC Cleanup.exe"
+        drop_link(link, "C:\\Other")
+        assert exists(link)
+        drop_link(link, "c:\\mine")
+        assert !exists(link)
+        assert link_target(link) == ""
+    }
+}
+
+/// Lists the app under Settings > Apps, with its uninstaller.
+fn register_app(dir: str) -> bool needs { Sys } {
+    let key: u64 = 0
+    if Sys.reg_create(HKCU, wide(REG_KEY), 0u32, 0, 0u32, 0xF003Fu32, 0, mut key, 0) != 0i32 { return false }
+    let ok = true
+    for (name, value) in [("DisplayName", APP.clone()), ("DisplayVersion", VERSION.clone()), ("DisplayIcon", "$dir\\$APP_EXE"), ("InstallLocation", dir.clone()), ("UninstallString", "\"$dir\\$UNINSTALL_EXE\" --uninstall")] {
+        let w = wide(value)
+        ok = Sys.reg_text(key, wide(name), 0u32, 1u32, w, w.len().to_u32() * 2u32) == 0i32 && ok
+    }
+    for (name, value) in [("NoModify", 1u32), ("NoRepair", 1u32), ("EstimatedSize", 2100u32)] {
+        let v = value
+        ok = Sys.reg_number(key, wide(name), 0u32, 4u32, mut v, 4u32) == 0i32 && ok
+    }
+    let _ = Sys.reg_close(key)
+    ok
+}
+
+/// Installs or updates. Returns what went wrong, or "".
+fn install(w: Wizard) -> str needs { Win, Sys, Com } {
+    let made = Sys.make_dirs(0, wide(w.dir), 0)
+    if !(made == 0i32 || made == 183i32 || made == 80i32) { return "Windows would not create that folder. Choose another one." }
+    let app = "${w.dir}\\$APP_EXE"
+    if !unpack_app(app) {
+        return if exists(app) { "Could not replace the app. Close PC Cleanup, then try again." } else { "Could not write to that folder. Choose another one." }
+    }
+    if !copy_self("${w.dir}\\$UNINSTALL_EXE") { return "Could not write the uninstaller. Try again." }
+    if !register_app(w.dir) { return "Could not add the app to Windows' list of installed apps. Try again." }
+    // An unticked box on an update takes the old shortcut away.
+    for (path, want) in [(desktop_link(), w.desktop), (start_link(), w.start_menu)] {
+        if want {
+            if !make_link(path, app, w.dir) { return "The app is installed, but a shortcut could not be made. Try again." }
+        } else {
+            drop_link(path, w.dir)
+        }
+    }
+    ""
+}
+
+/// Removes exactly what `install` made. Returns what went wrong, or "".
+fn uninstall(dir: str) -> str needs { Win, Sys, Com } {
+    let app = "$dir\\$APP_EXE"
+    if exists(app) && !erase_file(app) { return "PC Cleanup is still open. Close it, then try again." }
+    // The uninstaller that started this copy may need a moment to close.
+    let own = "$dir\\$UNINSTALL_EXE"
+    let tries: u32 = 0
+    while exists(own) && !erase_file(own) {
+        tries += 1
+        if tries > 20 { return "Could not remove the uninstaller. Try again." }
+        Sys.sleep(150u32)
+    }
+    for path in [desktop_link(), start_link()] { drop_link(path, dir) }
+    // Only an empty folder goes: anything else in it is not ours.
+    let _ = Win.remove_dir(long(dir))
+    let _ = Sys.reg_delete(HKCU, wide(REG_KEY))
+    ""
+}
+
+fn choose_folder(mut w: Wizard) needs { Win, Sys } {
+    let title = c_text("Choose where to install PC Cleanup. It gets a folder of its own there.", 0)
+    let name = Win.alloc(0x40u32, 1040)
+    // Real folders only, in the resizable dialog
+    let b = BrowseInfo { owner: w.window, name, title, flags: 0x41u32 }
+    let item = Sys.browse(mut b)
+    let _ = Win.free(title)
+    let _ = Win.free(name)
+    if item == 0 { return }
+    let buf: Vec<u16> = Vec.filled(1024, 0u16)
+    let ok = Sys.browse_path(item, mut buf) != 0i32
+    Win.task_free(item)
+    let path = from_wide(buf) ?? ""
+    if ok && !path.is_empty() {
+        w.dir = install_folder(path)
+        w.error = ""
+    }
+}
+
+fn push_button(w: Wizard, c: Canvas, mut spots: Vec<Spot>, x: i32, y: i32, width: i32, label: str, press: Press, dark: bool) needs { Win } {
+    let b = Box { x: c.px(x), y: c.px(y), w: c.px(width), h: c.px(34) }
+    let hot = w.hover == press
+    if w.focus == press { c.panel(b.inset(-c.px(2)), 9, WHITE, 0xFF4F86DF) }
+    let fill = if w.page is .Remove && dark { if hot { 0xFFA61B1Bu32 } else { RED } } else if dark { if hot { 0xFF3F3F46u32 } else { INK } } else if hot { PAGE } else { WHITE }
+    c.panel(b, 7, fill, if dark { 0u32 } else { 0xFFD8D8DDu32 })
+    let _ = c.text(label, b, w.fonts[F_BOLD], if dark { WHITE } else { INK }, T_CENTER)
+    spots.push(Spot { area: b, press })
+}
+
+fn tick_box(w: Wizard, c: Canvas, mut spots: Vec<Spot>, y: i32, label: str, on: bool, press: Press) needs { Win } {
+    let b = Box { x: c.px(32), y: c.px(y), w: c.px(330), h: c.px(28) }
+    if w.focus == press { c.panel(b, 6, WHITE, 0xFF4F86DF) } else if w.hover == press { c.panel(b, 6, 0xFFF8F8F9, 0) }
+    c.checkbox(c.px(40), c.px(y + 6), on)
+    let _ = c.text(label, Box { x: c.px(66), ..b }, w.fonts[F_BODY], INK, T_LEFT)
+    spots.push(Spot { area: b, press })
+}
+
+fn Wizard.render(mut w: Wizard) needs { Win, Sys } {
+    let g: u64 = 0
+    let _ = Win.gdip_graphics(w.dc, mut g)
+    let _ = Win.gdip_smooth(g, 4)
+    let c = Canvas { dc: w.dc, g, dpi: w.dpi }
+    let spots: Vec<Spot> = []
+    c.panel(Box { x: -c.px(4), y: -c.px(4), w: c.px(W + 8), h: c.px(H + 8) }, 0, PAGE, 0)
+    c.panel(Box { x: c.px(16), y: c.px(92), w: c.px(W - 32), h: c.px(252) }, 10, WHITE, LINE)
+    let _ = Win.gdip_flush(g, 1)
+    let _ = Sys.draw_icon(w.dc, c.px(20), c.px(20), w.icon, c.px(56), c.px(56), 0u32, 0, 3u32)
+
+    let (title, note) = match w.page {
+        .Welcome => (if w.update { "Update PC Cleanup" } else { "Welcome to PC Cleanup" }, "Version $VERSION"),
+        .Options => (if w.update { "Ready to update" } else { "Ready to install" }, "Step 2 of 3"),
+        .Done => (if w.update { "PC Cleanup is up to date" } else { "PC Cleanup is installed" }, "Step 3 of 3"),
+        .Remove => ("Uninstall PC Cleanup", w.dir.clone()),
+        .Removed => ("PC Cleanup is uninstalled", ""),
+    }
+    let _ = c.text(title, Box { x: c.px(90), y: c.px(22), w: c.px(W - 110), h: c.px(30) }, w.fonts[F_BIG], INK, T_LEFT)
+    let _ = c.text(note, Box { x: c.px(90), y: c.px(51), w: c.px(W - 110), h: c.px(20) }, w.fonts[F_SMALL], GREY, T_PATH)
+
+    let lines: Vec<(str, bool)> = match w.page {
+        .Welcome => [("See what is filling your drives, and choose what goes.", true), ("PC Cleanup finds old caches, forgotten downloads, duplicates and large files.", false), ("It only removes what you tick, and always asks first.", false), ("", false), ("Setup installs it just for you, so it needs no administrator password.", false)],
+        .Options => [("Install to", true)],
+        .Done => [("All set.", true), (if w.start_menu { "Find it in the Start menu by typing PC Cleanup." } else { "It is in ${w.dir}" }, false), ("To remove it later, go to Settings > Apps > Installed apps.", false)],
+        .Remove => [("Remove PC Cleanup from this PC?", true), ("This removes the app and its shortcuts. None of your own files are touched.", false), ("Things you moved to the Recycle Bin stay there.", false)],
+        .Removed => [("Done. The app and its shortcuts are gone.", true)],
+    }
+    let y = 110
+    for (text, strong) in lines {
+        let _ = c.text(text, Box { x: c.px(36), y: c.px(y), w: c.px(W - 72), h: c.px(22) }, w.fonts[if strong { F_TITLE } else { F_BODY }], if strong { INK } else { GREY }, T_LEFT)
+        y += if strong { 30 } else { 24 }
+    }
+    if w.page is .Options {
+        let b = Box { x: c.px(36), y: c.px(142), w: c.px(W - 72 - 104), h: c.px(34) }
+        c.panel(b, 7, 0xFFFAFAFA, 0xFFD8D8DD)
+        let _ = c.text(w.dir, Box { x: b.x + c.px(10), w: b.w - c.px(20), ..b }, w.fonts[F_MONO_SMALL], INK, T_PATH)
+        push_button(w, c, mut spots, W - 132, 142, 96, "Browse...", .Browse, false)
+        tick_box(w, c, mut spots, 196, "Add to the Start menu", w.start_menu, .StartMenu)
+        tick_box(w, c, mut spots, 228, "Add a desktop shortcut", w.desktop, .Desktop)
+        let _ = c.text("Needs about 2 MB.", Box { x: c.px(40), y: c.px(264), w: c.px(300), h: c.px(20) }, w.fonts[F_SMALL], GREY, T_LEFT)
+    }
+    if w.page is .Done { tick_box(w, c, mut spots, 210, "Open PC Cleanup now", w.launch, .Launch) }
+    if !w.error.is_empty() { let _ = c.text(w.error, Box { x: c.px(40), y: c.px(306), w: c.px(W - 80), h: c.px(24) }, w.fonts[F_BOLD], RED, T_LEFT) }
+
+    let end = !(w.page is .Welcome | .Options | .Remove)
+    if !end { push_button(w, c, mut spots, 16, 364, 96, "Cancel", .Cancel, false) }
+    if w.page is .Options { push_button(w, c, mut spots, W - 236, 364, 96, "Back", .Back, false) }
+    let next = match w.page {
+        .Welcome => "Next",
+        .Options => if w.update { "Update" } else { "Install" },
+        .Remove => "Uninstall",
+        .Done => "Finish",
+        .Removed => "Close",
+    }
+    push_button(w, c, mut spots, W - 132, 364, 116, next, .Next, true)
+    let _ = Win.gdip_flush(g, 1)
+    let _ = Win.gdip_delete_graphics(g)
+    w.spots = move spots
+    let _ = Win.invalidate(w.window, 0, 0)
+    let _ = Win.update(w.window)
+}
+
+fn open_wizard(mut w: Wizard) -> bool needs { Win, Sys, ProcSym } {
+    let token: u64 = 0
+    if Win.gdip_start(mut token, GdipInput {}, 0) != 0i32 { return false }
+    let inst = Win.module(0)
+    let proc = std.ffi.CFn.raw(ProcSym.entry())
+    let _ = Win.register(WndClass { proc, instance: inst, icon: Win.load_icon(inst, 1), cursor: Win.load_cursor(0, 32512), background: 0, name: c_text("PcCleanupSetup", 0) })
+    w.dpi = Win.dpi().to_i32()
+    for (size, weight, face) in [(12i32, 400i32, "Segoe UI"), (13, 400, "Segoe UI"), (13, 400, "Segoe UI Semibold"), (15, 400, "Segoe UI Semibold"), (14, 400, "Consolas"), (14, 700, "Consolas"), (22, 400, "Segoe UI Semibold"), (12, 400, "Consolas")] {
+        w.fonts.push(make_font(w.dpi, size, weight, face))
+    }
+    let size = 56 * w.dpi / 96
+    w.icon = Sys.load_image(inst, 1, 1u32, size, size, 0u32)
+    // A fixed-size window: caption, system menu and minimize only. Its frame is measured after.
+    let cw = W * w.dpi / 96
+    let ch = H * w.dpi / 96
+    let frame_w = 2 * (Win.metric(7) + Win.metric(92))
+    let frame_h = frame_w + Win.metric(4)
+    let x = (Win.metric(0) - cw) / 2
+    let y = (Win.metric(1) - ch) / 3
+    w.window = Win.create(0u32, wide("PcCleanupSetup"), wide("PC Cleanup Setup"), 0x00CA_0000u32, x, y, cw + frame_w, ch + frame_h, 0, 0, inst, 0)
+    if w.window == 0 { return false }
+    let r = Rect {}
+    let _ = Win.client_rect(w.window, mut r)
+    let screen = Win.get_dc(w.window)
+    w.dc = Win.memory_dc(screen)
+    let _ = Win.select(w.dc, Win.bitmap(screen, std.num.max(r.right, cw), std.num.max(r.bottom, ch)))
+    let _ = Win.release_dc(w.window, screen)
+    let _ = Win.bk_mode(w.dc, 1)
+    let _ = Win.set_long(w.window, -21, w.dc)
+    w.render()
+    let _ = Win.show(w.window, 1)
+    let _ = Win.update(w.window)
+    true
+}
+
+/// What the mouse or keyboard just pressed.
+fn pressed(mut w: Wizard, m: Msg) -> Press needs { Win, Sys } {
+    if m.hwnd != w.window { return .None }
+    let x = (m.lparam & 0xFFFFi64).to_u16().to_i16().to_i32()
+    let y = ((m.lparam >> 16i64) & 0xFFFFi64).to_u16().to_i16().to_i32()
+    let under: Press = .None
+    let order: Vec<Press> = []
+    for s in w.spots {
+        order.push(s.press)
+        if s.area.has(x, y) { under = s.press }
+    }
+    match m.message {
+        0x0200u32 => if under != w.hover { // WM_MOUSEMOVE
+            w.hover = under
+            w.render()
+        },
+        0x0201u32 | 0x0203u32 => { // a click
+            w.focus = .None
+            return under
+        },
+        0x0100u32 => match m.wparam { // WM_KEYDOWN
+            0x09 => { // Tab, with Shift for backwards
+                let n = order.len()
+                let back = Win.key_state(0x10) < 0i16
+                let at: u64 = if back { 0 } else { n - 1 }
+                for i in 0..n { if order[i] == w.focus { at = i } }
+                w.focus = order[if back { (at + n - 1) % n } else { (at + 1) % n }]
+                w.render()
+            },
+            0x20 => return w.focus,
+            0x0D => return if w.focus is .None { .Next } else { w.focus },
+            0x1B => return .Cancel,
+            _ => {},
+        },
+        _ => {},
+    }
+    .None
+}
+
+/// Does what was pressed. Returns false when the wizard is finished.
+fn act(mut w: Wizard, p: Press) -> bool needs { Win, Sys, Com } {
+    match p {
+        .None => return true,
+        .Cancel => return false,
+        .Back => {
+            w.page = .Welcome
+            w.error = ""
+        },
+        .Browse => choose_folder(mut w),
+        .Desktop => { w.desktop = !w.desktop },
+        .StartMenu => { w.start_menu = !w.start_menu },
+        .Launch => { w.launch = !w.launch },
+        .Next => match w.page {
+            .Welcome => { w.page = .Options },
+            .Options => {
+                w.error = install(w)
+                if w.error.is_empty() { w.page = .Done }
+            },
+            .Remove => {
+                w.error = uninstall(w.dir)
+                if w.error.is_empty() { w.page = .Removed }
+            },
+            .Done => {
+                if w.launch { let _ = Win.shell_execute(0, wide("open"), wide("${w.dir}\\$APP_EXE"), wide(""), 0, 1) }
+                return false
+            },
+            .Removed => return false,
+        },
+    }
+    w.hover = .None
+    w.focus = .None
+    w.render()
+    true
+}
+
+/// True in the program that carries the app inside it: Setup, and its copy Uninstall.exe.
+pub fn is_setup() -> bool needs { Sys } { Sys.find_resource(0, 10, 10) != 0 }
+
+pub fn setup(args: [str]) -> u8 needs { Win, Sys, Com, ProcSym } {
+    let _ = Sys.com_start(0, 2u32)
+    let me = own_path()
+    let w = Wizard {}
+    if args.len() >= 2 && args[0] == "--remove" {
+        // The Temp copy, told which folder to remove
+        w.page = .Remove
+        w.dir = args[1].clone()
+        if !exists("${w.dir}\\$UNINSTALL_EXE") { return 3 }
+    } else if me.lower().ends_with("\\uninstall.exe") {
+        let dir = me[0..me.len() - UNINSTALL_EXE.len() - 1].clone()
+        let copy = "${env_var("TEMP")}\\PC Cleanup Uninstall.exe"
+        if !copy_self(copy) {
+            let _ = Win.message_box(0, wide("The uninstaller is already open, or could not start."), wide(APP), 0x30u32)
+            return 4
+        }
+        let _ = Win.shell_execute(0, wide("open"), wide(copy), wide("--remove \"$dir\""), 0, 1)
+        return 0
+    } else {
+        let old = installed_folder()
+        w.update = !old.is_empty() && exists("$old\\$APP_EXE")
+        w.dir = if w.update { old } else {
+            // %LOCALAPPDATA%\Programs, where per-user apps go
+            install_folder(known_folder(Guid { a: 0x5CD7AEE2u32, b: 0x2219u16, c: 0x4A67u16, d: [0xB8u8, 0x5Du8, 0x6Cu8, 0x9Cu8, 0xE1u8, 0x56u8, 0x60u8, 0xCBu8] }))
+        }
+        if w.update {
+            w.desktop = is_our_link(desktop_link(), w.dir)
+            w.start_menu = is_our_link(start_link(), w.dir)
+        }
+    }
+    if !open_wizard(mut w) { return 2 }
+    let m = Msg {}
+    while Win.get_message(mut m, 0, 0u32, 0u32) > 0i32 {
+        if m.message == WM_APP_CLOSE { break }
+        if !act(mut w, pressed(mut w, m)) { break }
+        let _ = Win.dispatch(m)
+    }
+    let _ = Win.destroy(w.window)
+    0
+}

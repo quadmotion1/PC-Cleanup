@@ -1,0 +1,37 @@
+Package {
+    name: "cleanup"
+    version: "1.0.0"
+    entry: "cleanup.main"
+    caps: [.Env, .Fs, .Stdio]
+    windows: Windows { icon: "icon.ico", product: "PC Cleanup", description: "PC Cleanup" }
+    ffi: Ffi {
+        symbols: [
+            "cleanup_wndproc"
+            // Window and controls (user32, gdi32, comctl32)
+            "RegisterClassExW", "CreateWindowExW", "DefWindowProcW", "DestroyWindow", "ShowWindow", "UpdateWindow"
+            "GetMessageW", "PeekMessageW", "TranslateMessage", "DispatchMessageW", "PostMessageW", 
+            "SetWindowTextW", "GetClientRect", "InvalidateRect", 
+            "GetKeyState", "LoadCursorW", "LoadIconW", "GetDpiForSystem", "GetSystemMetrics", "MessageBoxW", "CreateFontW"
+            // Drawing (gdi32, gdiplus)
+            "SetWindowLongPtrW", "GetWindowLongPtrW", "BeginPaint", "EndPaint", "GetDC", "ReleaseDC", "CreateCompatibleDC", "CreateCompatibleBitmap"
+            "SelectObject", "DeleteObject", "BitBlt", "SetTextColor", "SetBkMode", "DrawTextW", "GetTextExtentPoint32W", "GdiplusStartup", "Gdip*"
+            // Files (kernel32)
+            "FindFirstFileExW", "FindNextFileW", "FindClose", "CreateFileW", "ReadFile", "SetFilePointerEx", "CloseHandle"
+            "GetFileInformationByHandle", "GetFileAttributesW", "GetFileAttributesExW", "SetFileAttributesW", "DeleteFileW", "RemoveDirectoryW", "GetLogicalDrives", "GetDriveTypeW", "GetDiskFreeSpaceExW"
+            "GetEnvironmentVariableW", "GetSystemTimeAsFileTime", "GetTickCount64", "GetModuleHandleW", "GetLongPathNameW", "GetFinalPathNameByHandleW"
+            // Setup: files, resources, registry and shortcuts
+            "WriteFile", "MoveFileExW", "SHCreateDirectoryExW", "GetModuleFileNameW", "Sleep"
+            "FindResourceW", "LoadResource", "LockResource", "SizeofResource", "LoadImageW", "DrawIconEx"
+            "RegCreateKeyExW", "RegSetValueExW", "RegGetValueW", "RegCloseKey", "RegDeleteTreeW"
+            "SHBrowseForFolderW", "SHGetPathFromIDListW", "CoInitializeEx", "CoCreateInstance", "@indirect"
+            // Memory
+            "LocalAlloc", "LocalFree", "RtlMoveMemory", "RtlCompareMemory", "lstrlenW", "CoTaskMemFree"
+            // Recycle Bin and Explorer (shell32)
+            "SHFileOperationW", "SHEmptyRecycleBinW", "SHGetKnownFolderPath", "ShellExecuteW"
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32", "gdiplus", "kernel32", "shell32", "ole32", "advapi32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

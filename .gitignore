@@ -1,0 +1,4 @@
+# Built by build.ps1; downloads belong on the Releases page
+*.exe
+*.obj
+*.res

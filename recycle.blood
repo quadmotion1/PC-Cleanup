@@ -1,0 +1,80 @@
+/// Removing things: to the Recycle Bin, or for good.
+namespace cleanup
+
+@derive(Copy, Eq)
+pub enum Outcome { Done, Partly, Changed, Failed }
+
+/// Sends one file or folder to the Recycle Bin. With `quiet`, a file in use is just skipped;
+/// otherwise Windows says so. Windows asks first if something is too big for the bin.
+fn to_bin(path: str, quiet: bool, owner: u64) -> bool needs { Win } {
+    // The shell call takes neither long paths nor wildcards safely, so refuse both.
+    if wide(path).len() > 259 || path.contains("*") || path.contains("?") { return false }
+    let p = c_text(path, 2)
+    // ALLOWUNDO | NOCONFIRMATION | WANTNUKEWARNING, plus SILENT | NOERRORUI when quiet
+    let flags = 0x4050u16 | (if quiet { 0x0404u16 } else { 0u16 })
+    let op = ShFileOp { hwnd: owner, func: 3u32, from: p, flags }
+    let rc = Win.sh_file_op(mut op)
+    let _ = Win.free(p)
+    rc == 0i32 && op.aborted == 0i32 && !exists(path)
+}
+
+/// Deletes one file for good, including a read-only one.
+fn erase_file(path: str) -> bool needs { Win } {
+    let p = long(path)
+    if Win.delete_file(p) != 0i32 { return true }
+    let attr = Win.attributes(p)
+    if attr == 0xFFFF_FFFFu32 || attr & 1u32 == 0u32 { return false }
+    let _ = Win.set_attributes(p, attr & 0xFFFF_FFFEu32)
+    if Win.delete_file(p) != 0i32 { return true }
+    let _ = Win.set_attributes(p, attr)
+    false
+}
+
+/// Deletes a file or folder for good. A link inside is removed without touching what it points
+/// to. Files changed in the last `min_days` days stay, as do files in use; then it returns false.
+pub fn erase(path: str, attr: u32, written: u64, min_days: u64, now: u64, mut ui: Ui) -> bool needs { Win } {
+    ui.pump()
+    if ui.cancel { return false }
+    let link = attr & 0x400u32 != 0u32
+    if !is_dir(attr) {
+        if min_days > 0 && age_days(now, written) < min_days { return false }
+        return erase_file(path)
+    }
+    let all = true
+    if !link {
+        let found = list_dir(path)
+        if found is .None { return false }
+        if found is .Some(items) {
+            for e in items { if !erase(join(path, e.name), e.attr, e.written, min_days, now, mut ui) { all = false } }
+        }
+    }
+    all && Win.remove_dir(long(path)) != 0i32
+}
+
+/// Rechecks a row against the disk right before removing it, then removes it: to the Recycle
+/// Bin, or for good when `forever` is set.
+pub fn remove_row(r: Row, forever: bool, mut ui: Ui) -> Outcome needs { Win } {
+    if r.kind is .Cache | .DevCache {
+        let attr = Win.attributes(long(r.path))
+        if attr == 0xFFFF_FFFFu32 || !is_dir(attr) || is_link_or_cloud(attr) { return .Changed }
+        let now: u64 = 0
+        Win.system_time(mut now)
+        let failed: u64 = 0
+        let done: u64 = 0
+        for e in cache_items(r.path, r.min_days, now) {
+            ui.pump()
+            if ui.cancel { break }
+            let path = join(r.path, e.name)
+            if (if forever { erase(path, e.attr, e.written, r.min_days, now, mut ui) } else { to_bin(path, true, ui.window) }) { done += 1 } else { failed += 1 }
+        }
+        return if ui.cancel || failed > 0 { if done > 0 || forever { .Partly } else { .Failed } } else { .Done }
+    }
+    // The file must still be the one the scan saw.
+    let d = AttrData {}
+    if Win.attributes_ex(long(r.path), 0i32, mut d) == 0i32 { return .Changed }
+    if is_dir(d.attr) || is_link_or_cloud(d.attr) || filetime(d.written) != r.written { return .Changed }
+    if (d.size_hi.to_u64() << 32) | d.size_lo.to_u64() != r.size { return .Changed }
+    // A duplicate goes only if its twin is still there and still identical.
+    if r.kind is .Duplicate && !same_content(r.keep, r.path, r.size, mut ui) { return .Changed }
+    if (if forever { erase_file(r.path) } else { to_bin(r.path, false, ui.window) }) { .Done } else { .Failed }
+}

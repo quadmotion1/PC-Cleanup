@@ -1,0 +1,480 @@
+/// The window's state and everything it draws. The whole window is drawn into a bitmap;
+/// `hits` remembers what each part of it does when clicked.
+namespace cleanup
+
+pub struct Drive { bit: u32, name: str, free: u64, total: u64, on: bool = true }
+
+@derive(Copy, Eq)
+pub enum Act { None, Scan, Drive, ByCategory, ByCleanup, Open, Tick, Reveal, SelectSafe, Clear, Remove, Erase, EmptyBin }
+
+@derive(Copy)
+pub struct Hit { area: Box, act: Act, arg: u64 }
+
+pub struct Ui {
+    window: u64 = 0
+    /// Set by Stop or by closing the window: the running job ends early.
+    cancel: bool = false
+    quit: bool = false
+    busy: bool = false
+    last_status: u64 = 0
+    /// Without a window (`--report`) there is nothing to update or listen to.
+    headless: bool = false
+    message: str = ""
+    drives: Vec<Drive> = []
+    rows: Vec<Row> = []
+    ticks: Vec<bool> = []
+    nodes: Vec<Node> = []
+    /// The drives the shown results came from.
+    scanned: u32 = 0
+    /// The folder shown in the map.
+    view: u64 = 0
+    cleanup_view: bool = false
+    scroll: i32 = 0
+    scroll_max: i32 = 0
+    hits: Vec<Hit> = []
+    hover: Hit = Hit { area: Box { x: 0, y: 0, w: 0, h: 0 }, act: .None, arg: 0 }
+    /// Moved by Tab; Space or Enter presses it.
+    focus: Hit = Hit { area: Box { x: 0, y: 0, w: 0, h: 0 }, act: .None, arg: 0 }
+    fonts: Vec<u64> = []
+    dpi: i32 = 96
+    dc: u64 = 0
+    bitmap: u64 = 0
+    w: i32 = 0
+    h: i32 = 0
+}
+
+/// Fill, border and text colour of a tile.
+fn cat_colors(c: Cat) -> (u32, u32) {
+    match c {
+        .Media => (0xFFFDE8DC, 0xFFF0C4A8),
+        .Code => (0xFFE0DFFC, 0xFFB9B6F0),
+        .Download => (0xFFD9F0F3, 0xFFA5D5DC),
+        .Archive => (0xFFFBDCE8, 0xFFEFAFC8),
+        .Cache => (0xFFDBE7FB, 0xFFA9C3EE),
+        .Other => (0xFFEDEEF0, 0xFFD0D2D7),
+    }
+}
+
+fn same_hit(a: Hit, b: Hit) -> bool { a.act == b.act && a.arg == b.arg }
+
+/// What is under a point. Later parts are drawn on top, so they win.
+pub fn Ui.at(ui: Ui, x: i32, y: i32) -> Hit {
+    let i = ui.hits.len()
+    while i > 0 {
+        i -= 1
+        if ui.hits[i].area.has(x, y) { return ui.hits[i] }
+    }
+    Hit { area: Box { x: 0, y: 0, w: 0, h: 0 }, act: .None, arg: 0 }
+}
+
+pub fn Ui.selected(ui: Ui) -> (u64, u64) {
+    let n: u64 = 0
+    let size: u64 = 0
+    for i in 0..ui.rows.len() {
+        if ui.ticks[i] {
+            n += 1
+            size += ui.rows[i].size
+        }
+    }
+    (n, size)
+}
+
+fn row_total(rows: [Row], safe: bool) -> (u64, u64) {
+    let n: u64 = 0
+    let size: u64 = 0
+    for r in rows {
+        if r.kind.is_safe() == safe {
+            n += 1
+            size += r.size
+        }
+    }
+    (n, size)
+}
+
+/// Makes the bitmap match the window's size.
+fn fit_bitmap(mut ui: Ui) needs { Win } {
+    let r = Rect {}
+    let _ = Win.client_rect(ui.window, mut r)
+    let w = std.num.max(r.right, ui.dpi * 820 / 96)
+    let h = std.num.max(r.bottom, ui.dpi * 560 / 96)
+    if w == ui.w && h == ui.h && ui.dc != 0 { return }
+    let screen = Win.get_dc(ui.window)
+    if ui.dc == 0 { ui.dc = Win.memory_dc(screen) }
+    let fresh = Win.bitmap(screen, w, h)
+    let _ = Win.release_dc(ui.window, screen)
+    let _ = Win.select(ui.dc, fresh)
+    if ui.bitmap != 0 { let _ = Win.delete_object(ui.bitmap) }
+    ui.bitmap = fresh
+    ui.w = w
+    ui.h = h
+    let _ = Win.bk_mode(ui.dc, 1)
+    // The window procedure copies from this when Windows asks for a repaint.
+    let _ = Win.set_long(ui.window, -21, ui.dc)
+}
+
+fn button(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box, label: str, act: Act, arg: u64, dark: bool, on: bool) needs { Win } {
+    let hot = on && ui.hover.act == act && ui.hover.arg == arg
+    let fill = if act is .Erase && on { if hot { 0xFFA61B1Bu32 } else { 0xFFC62828u32 } } else if dark { if !on { 0xFFB8B8BEu32 } else if hot { 0xFF3F3F46u32 } else { INK } } else if hot { 0xFFF4F4F5u32 } else { WHITE }
+    c.panel(b, 7, fill, if dark { 0u32 } else { 0xFFD8D8DDu32 })
+    let _ = c.text(label, b, ui.fonts[F_BOLD], if dark { WHITE } else if on { INK } else { 0xFFA1A1AAu32 }, T_CENTER)
+    if on { hits.push(Hit { area: b, act, arg }) }
+}
+
+fn draw_toolbar(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box) -> i32 needs { Win } {
+    let bh = c.px(34)
+    button(ui, c, mut hits, Box { x: b.x, y: b.y, w: c.px(120), h: bh }, if ui.busy { "Stop" } else { "Scan my PC" }, .Scan, 0, true, true)
+    let x = b.x + c.px(132)
+    let y = b.y
+    for i in 0..ui.drives.len() {
+        let d = ui.drives[i]
+        let w = c.px(76)
+        if x + w > b.x + b.w {
+            x = b.x + c.px(132)
+            y += bh + c.px(6)
+        }
+        let chip = Box { x, y, w, h: bh }
+        let hot = ui.hover.act is .Drive && ui.hover.arg == i && !ui.busy
+        c.panel(chip, 7, if hot { 0xFFF4F4F5u32 } else { WHITE }, if d.on { 0xFF8E8E98u32 } else { 0xFFDEDEE3u32 })
+        c.checkbox(x + c.px(12), y + c.px(9), d.on)
+        let _ = c.text(d.name, Box { x: x + c.px(38), y, w: w - c.px(40), h: bh }, ui.fonts[F_BOLD], if d.on { INK } else { GREY }, T_LEFT)
+        if !ui.busy { hits.push(Hit { area: chip, act: .Drive, arg: i }) }
+        x += w + c.px(6)
+    }
+    let _ = c.text(ui.message, Box { x: b.x + c.px(2), y: y + bh + c.px(5), w: b.w - c.px(4), h: c.px(20) }, ui.fonts[F_SMALL], GREY, T_LEFT)
+    y + bh + c.px(31)
+}
+
+fn stat(ui: Ui, c: Canvas, b: Box, label: str, dot: u32, value: str, note: str, note_color: u32) needs { Win } {
+    let x = b.x + c.px(16)
+    let lx = x
+    if dot != 0u32 {
+        c.panel(Box { x, y: b.y + c.px(19), w: c.px(7), h: c.px(7) }, 4, dot, 0)
+        lx += c.px(13)
+    }
+    let _ = c.text(label, Box { x: lx, y: b.y + c.px(12), w: b.x + b.w - lx, h: c.px(20) }, ui.fonts[F_SMALL], GREY, T_LEFT)
+    let used = c.text(value, Box { x, y: b.y + c.px(34), w: b.w - c.px(20), h: c.px(32) }, ui.fonts[F_BIG], INK, T_LEFT)
+    let nx = x + used + c.px(8)
+    let _ = c.text(note, Box { x: nx, y: b.y + c.px(39), w: b.x + b.w - nx - c.px(4), h: c.px(24) }, ui.fonts[F_MONO_SMALL], note_color, T_LEFT)
+}
+
+fn draw_stats(ui: Ui, c: Canvas, b: Box) needs { Win } {
+    c.panel(b, 10, WHITE, LINE)
+    let free: u64 = 0
+    let used: u64 = 0
+    let shown = ui.scanned
+    for d in ui.drives {
+        if (if shown == 0u32 { d.on } else { d.bit & shown != 0u32 }) {
+            free += d.free
+            used += d.total - d.free
+        }
+    }
+    let (_, size) = ui.selected()
+    let (safe_n, safe) = row_total(ui.rows, true)
+    let (look_n, look) = row_total(ui.rows, false)
+    let seen = if ui.nodes.is_empty() { 0u64 } else { ui.nodes[0].size }
+    let w = b.w / 4
+    for i in 1i32..4i32 { c.line(b.x + w * i, b.y, b.x + w * i, b.y + b.h - 1, LINE, 1) }
+    let done = shown != 0u32
+    stat(ui, c, Box { w, ..b }, "Free after cleanup", 0, human(free + size), if size > 0 { "+${human(size)}" } else { "" }, GREEN)
+    stat(ui, c, Box { x: b.x + w, w, ..b }, "Safe to remove", GREEN, if done { human(safe) } else { "-" }, if done { "$safe_n items" } else { "" }, GREY)
+    stat(ui, c, Box { x: b.x + w * 2, w, ..b }, "Needs review", AMBER, if done { human(look) } else { "-" }, if done { "$look_n items" } else { "" }, GREY)
+    stat(ui, c, Box { x: b.x + w * 3, w, ..b }, "Not scanned", 0, if done { human(if used > seen { used - seen } else { 0 }) } else { "-" }, if done { "system, apps & games" } else { "" }, GREY)
+}
+
+/// A tile to draw: a real node, or (in the Cleanup view) a group of rows.
+struct Tile { name: str, size: u64, node: u64, row: Option<u64>, cat: Cat, kids: Vec<Tile> }
+
+fn sort_tiles(mut t: Vec<Tile>) {
+    t.retain { x => x.size > 0 }
+    t.sort_by { (a: Tile, b: Tile) -> Ordering => b.size.cmp(a.size) }
+}
+
+/// Two levels of folders below the one in view.
+fn folder_tiles(ui: Ui) -> Vec<Tile> {
+    let top: Vec<Tile> = []
+    if ui.nodes.is_empty() { return top }
+    let row_of: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..ui.rows.len() { row_of.insert(ui.rows[i].node, i) }
+    let place: Map<u64, u64> = Map.new<u64, u64>()
+    // Parents come before children, so one pass finds both levels.
+    for i in 1..ui.nodes.len() {
+        let n = ui.nodes[i]
+        let t = Tile { name: n.name.clone(), size: n.size, node: i, row: row_of.lookup(i), cat: n.cat, kids: [] }
+        if n.parent == ui.view {
+            place.insert(i, top.len())
+            top.push(t)
+        } else if place.lookup(n.parent) is .Some(p) {
+            top[p].kids.push(t)
+        }
+    }
+    top
+}
+
+/// The findings, grouped by type.
+fn cleanup_tiles(ui: Ui) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for (kind, name, cat) in [(Kind.Cache, "Caches", Cat.Cache), (Kind.DevCache, "Project caches", Cat.Code), (Kind.Duplicate, "Duplicates", Cat.Archive), (Kind.Download, "Old downloads", Cat.Download), (Kind.Large, "Large files", Cat.Media)] {
+        let t = Tile { name: name.clone(), size: 0, node: 0, row: .None, cat, kids: [] }
+        for i in 0..ui.rows.len() {
+            let r = ui.rows[i]
+            if r.kind != kind { continue }
+            t.size += r.size
+            t.kids.push(Tile { name: r.title.clone(), size: r.size, node: r.node, row: .Some(i), cat, kids: [] })
+        }
+        out.push(t)
+    }
+    out
+}
+
+fn has_kids(ui: Ui, node: u64) -> bool {
+    for i in node + 1..ui.nodes.len() { if ui.nodes[i].parent == node { return true } }
+    false
+}
+
+fn draw_tile(ui: Ui, c: Canvas, mut hits: Vec<Hit>, t: Tile, b: Box, inner: bool) needs { Win } {
+    if b.w < 3 || b.h < 3 { return }
+    let (fill, border) = cat_colors(t.cat)
+    // A finding shows its details; a folder opens.
+    let hit = match t.row {
+        .Some(r) => Hit { area: b, act: .Tick, arg: r },
+        .None => Hit { area: b, act: if t.node > 0 { Act.Open } else { Act.None }, arg: t.node },
+    }
+    let hot = !(hit.act is .None) && same_hit(ui.hover, hit)
+    c.panel(b, 5, fill, if hot { INK } else { border })
+    let ticked = false
+    if t.row is .Some(r) {
+        ticked = ui.ticks[r]
+        c.stripes(b, 5, if ui.rows[r].kind.is_safe() { 0xFF7CC39Du32 } else { 0xFFE3B57Eu32 })
+    }
+    if !(hit.act is .None) { hits.push(hit) }
+    let pad = c.px(7)
+    let head = c.px(22)
+    if b.w < c.px(44) || b.h < c.px(20) { return }
+    let big = !t.kids.is_empty() && b.h > c.px(62) && b.w > c.px(70)
+    let font = if inner { ui.fonts[F_SMALL] } else { ui.fonts[F_BOLD] }
+    let size_w = if big && b.w > c.px(150) { c.px(70) } else { 0 }
+    let mark_w = if ticked && b.w > c.px(64) { c.px(20) } else { 0 }
+    let _ = c.text(t.name, Box { x: b.x + pad, y: b.y + c.px(2), w: b.w - pad * 2 - size_w - mark_w, h: head }, font, if inner { 0xFF52525Bu32 } else { INK }, T_LEFT)
+    if mark_w > 0 { c.checkbox(b.x + b.w - c.px(22), b.y + c.px(5), true) }
+    if big {
+        if size_w > 0 { let _ = c.text(human(t.size), Box { x: b.x + b.w - pad - size_w, y: b.y + c.px(2), w: size_w, h: head }, ui.fonts[F_MONO_SMALL], GREY, T_RIGHT) }
+        draw_tiles(ui, c, mut hits, t.kids, t.size, Box { x: b.x + c.px(5), y: b.y + head + c.px(3), w: b.w - c.px(10), h: b.h - head - c.px(8) }, true)
+    } else if b.h > c.px(44) && b.w > c.px(58) {
+        let _ = c.text(human(t.size), Box { x: b.x + pad, y: b.y + b.h - c.px(25), w: b.w - pad, h: c.px(22) }, ui.fonts[if inner { F_MONO } else { F_MONO_BOLD }], INK, T_LEFT)
+    }
+}
+
+fn draw_tiles(ui: Ui, c: Canvas, mut hits: Vec<Hit>, tiles: [Tile], total: u64, b: Box, inner: bool) needs { Win } {
+    // The biggest get a tile each; the rest, and loose small files, share one.
+    let most: u64 = if inner { 14 } else { 26 }
+    let list: Vec<Tile> = tiles.to_vec()
+    sort_tiles(mut list)
+    if list.len() > most { list.truncate(most) }
+    let sum: u64 = 0
+    for t in list { sum += t.size }
+    let sizes: Vec<u64> = []
+    for t in list { sizes.push(t.size) }
+    let rest = if total > sum { total - sum } else { 0 }
+    if rest > total / 200 {
+        let other = Tile { name: "Other files", size: rest, node: 0, row: .None, cat: .Other, kids: [] }
+        let at: u64 = 0
+        while at < sizes.len() && sizes[at] >= rest { at += 1 }
+        sizes.insert(at, rest) catch { NotFound { .. } => return }
+        list.insert(at, move other) catch { NotFound { .. } => return }
+    }
+    let boxes = treemap(sizes, b)
+    let gap = c.px(if inner { 2 } else { 3 })
+    for i in 0..boxes.len() {
+        let a = boxes[i]
+        draw_tile(ui, c, mut hits, list[i], Box { x: a.x, y: a.y, w: a.w - gap, h: a.h - gap }, inner)
+    }
+}
+
+fn draw_map(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box) needs { Win } {
+    c.panel(b, 10, WHITE, LINE)
+    let x = b.x + c.px(16)
+    let w = b.w - c.px(32)
+    let _ = c.text("Explorer", Box { x, y: b.y + c.px(12), w: c.px(200), h: c.px(22) }, ui.fonts[F_TITLE], INK, T_LEFT)
+    // Category | Cleanup
+    let tw = c.px(168)
+    let toggle = Box { x: b.x + b.w - tw - c.px(16), y: b.y + c.px(15), w: tw, h: c.px(32) }
+    c.panel(toggle, 8, PAGE, LINE)
+    for i in 0..2 {
+        let half = Box { x: toggle.x + c.px(3) + i.to_i32() * (tw / 2 - c.px(2)), y: toggle.y + c.px(3), w: tw / 2 - c.px(4), h: toggle.h - c.px(6) }
+        let on = (i == 1) == ui.cleanup_view
+        if on { c.panel(half, 6, WHITE, LINE) }
+        let _ = c.text(if i == 0 { "Category" } else { "Cleanup" }, half, ui.fonts[if on { F_BOLD } else { F_BODY }], if on { INK } else { GREY }, T_CENTER)
+        hits.push(Hit { area: half, act: if i == 0 { Act.ByCategory } else { Act.ByCleanup }, arg: 0 })
+    }
+    // The line under the title names whatever the mouse is on.
+    let hint = match ui.hover.act {
+        .Open if ui.hover.arg > 0 && ui.hover.arg < ui.nodes.len() => "${ui.nodes[ui.hover.arg].path}  ${human(ui.nodes[ui.hover.arg].size)}",
+        .Tick if ui.hover.arg < ui.rows.len() => "${ui.rows[ui.hover.arg].path}  ${human(ui.rows[ui.hover.arg].size)}",
+        _ => "Sized by space used. Click a folder to open it, a striped tile to tick it.",
+    }
+    let _ = c.text(hint, Box { x, y: b.y + c.px(34), w: w - tw - c.px(12), h: c.px(20) }, ui.fonts[F_SMALL], GREY, T_PATH)
+    c.line(b.x, b.y + c.px(62), b.x + b.w - 1, b.y + c.px(62), LINE, 1)
+
+    let area = Box { x, y: b.y + c.px(98), w, h: b.h - c.px(98) - c.px(42) }
+    if ui.nodes.is_empty() {
+        let _ = c.text(if ui.busy { "Scanning..." } else { "Tick the drives to check, then press Scan my PC." }, area, ui.fonts[F_BODY], GREY, T_CENTER)
+    } else {
+        let total = if ui.cleanup_view { row_total(ui.rows, true).1 + row_total(ui.rows, false).1 } else { ui.nodes[ui.view].size }
+        let crumb = Box { x, y: b.y + c.px(69), w: w - c.px(90), h: c.px(24) }
+        if ui.cleanup_view {
+            let _ = c.text("Everything you could remove, by type", crumb, ui.fonts[F_SMALL], GREY, T_LEFT)
+        } else if ui.view == 0 {
+            let _ = c.text("This PC", crumb, ui.fonts[F_SMALL], GREY, T_LEFT)
+        } else {
+            let n = ui.nodes[ui.view]
+            let hot = ui.hover.act is .Open && ui.hover.arg == n.parent
+            let _ = c.text("< Back    ${if n.path.is_empty() { n.name } else { n.path }}", crumb, ui.fonts[F_SMALL], if hot { INK } else { GREY }, T_PATH)
+            hits.push(Hit { area: crumb, act: .Open, arg: n.parent })
+        }
+        let _ = c.text(human(total), Box { x: x + w - c.px(90), y: b.y + c.px(69), w: c.px(88), h: c.px(24) }, ui.fonts[F_MONO_SMALL], GREY, T_RIGHT)
+        let tiles = if ui.cleanup_view { cleanup_tiles(ui) } else { folder_tiles(ui) }
+        draw_tiles(ui, c, mut hits, tiles, total, area, false)
+    }
+    // Legend
+    let lx = x
+    let ly = b.y + b.h - c.px(32)
+    for (name, color) in [("Documents & media", 0xFFE08A4Fu32), ("Projects", 0xFF7A74E8u32), ("Downloads", 0xFF4FB3C0u32), ("Installers & images", 0xFFD9588Eu32), ("Caches", 0xFF4F86DFu32), ("Other", 0xFF8E9096u32)] {
+        c.panel(Box { x: lx, y: ly + c.px(6), w: c.px(8), h: c.px(8) }, 2, color, 0)
+        let used = c.text(name, Box { x: lx + c.px(14), y: ly, w: b.x + b.w - lx - c.px(20), h: c.px(20) }, ui.fonts[F_SMALL], GREY, T_LEFT)
+        lx += used + c.px(32)
+    }
+}
+
+fn clip_hit(a: Box, top: i32, bottom: i32) -> Box {
+    let y = std.num.max(a.y, top)
+    Box { x: a.x, y, w: a.w, h: std.num.max(std.num.min(a.y + a.h, bottom) - y, 0) }
+}
+
+/// Draws the list and returns how far it can scroll.
+fn draw_list(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box) -> i32 needs { Win } {
+    c.panel(b, 10, WHITE, LINE)
+    let x = b.x + c.px(16)
+    let w = b.w - c.px(32)
+    let top = b.y + c.px(62)
+    let bottom = b.y + b.h - c.px(170)
+    let row_h = c.px(68)
+    let head_h = c.px(34)
+    let y = top - ui.scroll
+    for safe in [true, false] {
+        let (n, size) = row_total(ui.rows, safe)
+        if n == 0 { continue }
+        if y + head_h > top && y < bottom {
+            let pill = Box { x, y: y + c.px(8), w: c.px(if safe { 104 } else { 84 }), h: c.px(20) }
+            c.panel(pill, 10, if safe { 0xFFE3F5EAu32 } else { 0xFFFCEEDCu32 }, 0)
+            let _ = c.text(if safe { "Safe to remove" } else { "Review first" }, pill, ui.fonts[F_SMALL], if safe { GREEN } else { AMBER }, T_CENTER)
+            let _ = c.text(human(size), Box { x: x + w - c.px(90), y: y + c.px(6), w: c.px(90), h: c.px(24) }, ui.fonts[F_MONO_SMALL], GREY, T_RIGHT)
+        }
+        y += head_h
+        for i in 0..ui.rows.len() {
+            let r = ui.rows[i]
+            if r.kind.is_safe() != safe { continue }
+            if y + row_h > top && y < bottom {
+                let area = Box { x: b.x + 1, y, w: b.w - 2, h: row_h }
+                if (ui.hover.act is .Tick | .Reveal) && ui.hover.arg == i { c.panel(area, 1, 0xFFF8F8F9, 0) }
+                c.line(b.x, y, b.x + b.w - 1, y, LINE, 1)
+                c.checkbox(x, y + c.px(26), ui.ticks[i])
+                let tx = x + c.px(28)
+                let size_w = c.px(78)
+                let tw = b.x + b.w - tx - size_w - c.px(38)
+                let _ = c.text(r.title, Box { x: tx, y: y + c.px(6), w: tw, h: c.px(20) }, ui.fonts[F_BOLD], INK, T_LEFT)
+                let _ = c.text(r.path, Box { x: tx, y: y + c.px(25), w: tw, h: c.px(18) }, ui.fonts[F_MONO_SMALL], GREY, T_PATH)
+                let _ = c.text(r.why, Box { x: tx, y: y + c.px(43), w: tw + size_w, h: c.px(18) }, ui.fonts[F_SMALL], GREY, if r.kind is .Duplicate { T_PATH } else { T_LEFT })
+                let _ = c.text(human(r.size), Box { x: b.x + b.w - size_w - c.px(38), y: y + c.px(6), w: size_w, h: c.px(20) }, ui.fonts[F_MONO_BOLD], INK, T_RIGHT)
+                let ax = b.x + b.w - c.px(22)
+                let ay = y + c.px(16)
+                let mark = if ui.hover.act is .Reveal && ui.hover.arg == i { INK } else { 0xFFA1A1AAu32 }
+                c.line(ax, ay - c.px(4), ax + c.px(4), ay, mark, 1)
+                c.line(ax + c.px(4), ay, ax, ay + c.px(4), mark, 1)
+                if !ui.busy {
+                    hits.push(Hit { area: clip_hit(area, top, bottom), act: .Tick, arg: i })
+                    hits.push(Hit { area: clip_hit(Box { x: ax - c.px(12), y, w: c.px(32), h: row_h }, top, bottom), act: .Reveal, arg: i })
+                }
+            }
+            y += row_h
+        }
+    }
+    let content = y + ui.scroll - top
+    // Cover rows that ran past the top or bottom, then draw the header and footer over them.
+    let above = Box { x: b.x + 1, y: b.y + c.px(8), w: b.w - 2, h: top - b.y - c.px(8) }
+    c.panel(above, 0, WHITE, 0)
+    c.panel(Box { x: b.x + 1, y: bottom, w: b.w - 2, h: b.y + b.h - bottom - c.px(8) }, 0, WHITE, 0)
+    let _ = c.text("Recommendations", Box { x, y: b.y + c.px(12), w, h: c.px(22) }, ui.fonts[F_TITLE], INK, T_LEFT)
+    let _ = c.text("Tick what to remove. The arrow shows it in Explorer.", Box { x, y: b.y + c.px(34), w, h: c.px(20) }, ui.fonts[F_SMALL], GREY, T_LEFT)
+    c.line(b.x, top, b.x + b.w - 1, top, LINE, 1)
+    c.line(b.x, bottom, b.x + b.w - 1, bottom, LINE, 1)
+    if ui.rows.is_empty() {
+        let _ = c.text(if ui.nodes.is_empty() { "Results appear here after a scan." } else { "Nothing to clean up here." }, Box { x, y: top + c.px(20), w, h: c.px(24) }, ui.fonts[F_BODY], GREY, T_LEFT)
+    }
+    let view_h = bottom - top
+    if content > view_h {
+        let bar = std.num.max(view_h * view_h / content, c.px(24))
+        let at = (view_h - bar) * ui.scroll / std.num.max(content - view_h, 1)
+        c.panel(Box { x: b.x + b.w - c.px(6), y: top + at, w: c.px(4), h: bar }, 2, 0xFFD0D0D6, 0)
+    }
+    let (n, size) = ui.selected()
+    let used = c.text(human(size), Box { x, y: bottom + c.px(8), w, h: c.px(24) }, ui.fonts[F_MONO_BOLD], INK, T_LEFT)
+    let _ = c.text("selected, $n items", Box { x: x + used + c.px(8), y: bottom + c.px(8), w: w - used - c.px(8), h: c.px(24) }, ui.fonts[F_SMALL], GREY, T_LEFT)
+    let gap = c.px(8)
+    let half = (w - gap) / 2
+    let y1 = bottom + c.px(38)
+    let y2 = y1 + c.px(42)
+    let free = !ui.busy
+    let any = free && !ui.rows.is_empty()
+    button(ui, c, mut hits, Box { x, y: y1, w: half, h: c.px(34) }, "Select safe", .SelectSafe, 0, false, any)
+    button(ui, c, mut hits, Box { x: x + half + gap, y: y1, w: half, h: c.px(34) }, "Clear ticks", .Clear, 0, false, free && n > 0)
+    button(ui, c, mut hits, Box { x, y: y2, w: half, h: c.px(34) }, "Move to Recycle Bin", .Remove, 0, false, free && n > 0)
+    button(ui, c, mut hits, Box { x: x + half + gap, y: y2, w: half, h: c.px(34) }, "Empty Recycle Bin", .EmptyBin, 0, false, free)
+    button(ui, c, mut hits, Box { x, y: y2 + c.px(42), w, h: c.px(34) }, "Delete permanently", .Erase, 0, true, free && n > 0)
+    std.num.max(content - view_h, 0)
+}
+
+/// Redraws the window.
+pub fn Ui.render(mut ui: Ui) needs { Win } {
+    if ui.headless || ui.window == 0 { return }
+    fit_bitmap(mut ui)
+    let g: u64 = 0
+    let _ = Win.gdip_graphics(ui.dc, mut g)
+    let _ = Win.gdip_smooth(g, 4)
+    let c = Canvas { dc: ui.dc, g, dpi: ui.dpi }
+    let hits: Vec<Hit> = []
+    // Square corners reach past the edge, so the page colour covers everything.
+    c.panel(Box { x: -c.px(4), y: -c.px(4), w: ui.w + c.px(8), h: ui.h + c.px(8) }, 0, PAGE, 0)
+    let pad = c.px(12)
+    let w = ui.w - pad * 2
+    let y = draw_toolbar(ui, c, mut hits, Box { x: pad, y: pad, w, h: 0 })
+    draw_stats(ui, c, Box { x: pad, y, w, h: c.px(78) })
+    y += c.px(90)
+    let side = std.num.min(c.px(370), w * 2 / 5)
+    let h = ui.h - y - pad
+    draw_map(ui, c, mut hits, Box { x: pad, y, w: w - side - pad, h })
+    let most = draw_list(ui, c, mut hits, Box { x: pad + w - side, y, w: side, h })
+    if !(ui.focus.act is .None) {
+        for a in hits {
+            if same_hit(a, ui.focus) {
+                let pen: u64 = 0
+                let p = rounded(a.area.inset(-1), c.px(7))
+                let _ = Win.gdip_pen(0xFF4F86DF, c.px(2).to_f32(), 2, mut pen)
+                let _ = Win.gdip_draw_path(g, pen, p)
+                let _ = Win.gdip_delete_pen(pen)
+                let _ = Win.gdip_delete_path(p)
+                break
+            }
+        }
+    }
+    let _ = Win.gdip_flush(g, 1)
+    let _ = Win.gdip_delete_graphics(g)
+    ui.hits = move hits
+    ui.scroll_max = most
+    if ui.scroll > most {
+        ui.scroll = most
+        ui.render()
+        return
+    }
+    let _ = Win.invalidate(ui.window, 0, 0)
+    let _ = Win.update(ui.window)
+}

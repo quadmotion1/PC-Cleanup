@@ -1,0 +1,607 @@
+/// What the app looks for, and the rules that keep it away from files that matter.
+/// Scanning only reads. The one function that removes anything is `recycle_row` in recycle.blood.
+namespace cleanup
+
+pub const MB: u64 = 1_048_576
+pub const DAY: u64 = 864_000_000_000 // in FILETIME ticks (100 ns)
+pub const MIN_CACHE: u64 = 52_428_800 // 50 MB
+pub const MIN_FILE: u64 = 52_428_800 // 50 MB: duplicates and old downloads
+pub const MIN_LARGE: u64 = 1_073_741_824 // 1 GB
+pub const OLD_DOWNLOAD_DAYS: u64 = 30
+
+@derive(Copy, Eq)
+pub enum Kind { Cache, DevCache, Duplicate, Download, Large }
+
+/// Caches are refilled by the programs that own them. Everything else needs a look first.
+pub fn Kind.is_safe(k: Kind) -> bool { k is .Cache | .DevCache }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Cache => "Cache",
+        .DevCache => "Project cache",
+        .Duplicate => "Duplicate",
+        .Download => "Old download",
+        .Large => "Large file",
+    }
+}
+
+/// One line in the list. For a cache, `path` is a folder whose contents go and which itself stays.
+pub struct Row {
+    kind: Kind
+    title: str
+    /// Its tile in the map.
+    node: u64 = 0
+    path: str
+    size: u64
+    why: str
+    /// For a duplicate: the identical copy that stays.
+    keep: str = ""
+    /// For a cache: leave alone anything directly inside it that changed in the last `min_days` days.
+    min_days: u64 = 0
+    written: u64 = 0
+}
+
+pub struct Entry { name: str, attr: u32, size: u64, written: u64 }
+pub struct FileRec { path: str, size: u64, written: u64, download: bool, node: u64 = 0 }
+pub struct CacheSpec { path: str, title: str = "", why: str, min_days: u64, kind: Kind = .Cache }
+
+/// What a tile holds, which sets its colour.
+@derive(Copy, Eq)
+pub enum Cat { Media, Code, Download, Archive, Cache, Other }
+
+/// A folder or big file in the map. `size` covers everything inside once `add_up` has run.
+/// A parent always comes before its children, and node 0 is the whole PC.
+pub struct Node { name: str, path: str, parent: u64, size: u64 = 0, cat: Cat = .Other, depth: u64 = 0 }
+
+/// Folders deeper than this count towards the folder above them.
+pub const MAX_DEPTH: u64 = 5
+
+pub struct Scan {
+    nodes: Vec<Node>
+    rows: Vec<Row>
+    files: Vec<FileRec>
+    /// Lower-cased folders the drive walk must not enter.
+    skip: Set<str>
+    downloads: str
+    now: u64
+    /// The drives to look at: bit 0 is A:, bit 1 is B:, and so on.
+    drives: u32
+    seen: u64 = 0
+    unreadable: u64 = 0
+}
+
+/// Folders of Windows, installed programs and games. Nothing inside is ever listed.
+pub fn is_protected_name(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    if n.starts_with("program files") || n.starts_with("$$") || n.starts_with("modrinth") { return true }
+    match n {
+        "windows" | "windows.old" | "programdata" | "appdata" | "system volume information" | "recovery" | "boot" | "efi" => true,
+        "config.msi" | "msocache" | "perflogs" | "windowsapps" | "wpsystem" | "wudownloadcache" | "deliveryoptimization" => true,
+        "steamlibrary" | "steamapps" | "xboxgames" | "epic games" | "riot games" | "rockstar games" | "battle.net" => true,
+        "node_modules" | "npm-global" | "plug-ins" | "plugins" | "ps3_game" | "ps3_content" | "ps3_extra" => true,
+        "dev_hdd0" | "dev_flash" | "dev_bdvd" | ".git" | ".svn" | ".vscode" => true,
+        _ => false,
+    }
+}
+
+/// Reparse points (links, junctions) and files that only live in the cloud (OneDrive, iCloud).
+/// Following a link could list a file twice, and reading a cloud file would download it.
+pub fn is_link_or_cloud(attr: u32) -> bool { attr & (0x400u32 | 0x1000u32 | 0x40000u32 | 0x400000u32) != 0u32 }
+pub fn is_dir(attr: u32) -> bool { attr & 0x10u32 != 0u32 }
+pub fn is_system(attr: u32) -> bool { attr & 0x4u32 != 0u32 }
+
+pub fn join(dir: str, name: str) -> str {
+    if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
+}
+
+pub fn base_name(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '\\' { at = i + 1 }
+    }
+    path[at..path.len()].clone()
+}
+
+pub fn is_under(path: str, dir: str) -> bool {
+    if dir.is_empty() { return false }
+    let p = std.text.ascii_lower_str(path)
+    let d = std.text.ascii_lower_str(dir)
+    p == d || p.starts_with(join(d, ""))
+}
+
+pub fn age_days(now: u64, written: u64) -> u64 { if now > written { (now - written) / DAY } else { 0 } }
+
+pub fn human(size: u64) -> str {
+    let gb = size.to_f64() / 1073741824.0
+    if gb >= 1.0 { "${std.text.fmt_f64_fixed(gb, 1)} GB" } else { "${size / MB} MB" }
+}
+
+/// Everything directly inside `dir`, or `.None` if Windows won't let us read it.
+pub fn list_dir(dir: str) -> Option<Vec<Entry>> needs { Win } {
+    let d = FindData { attr: 0, created: [0u32; 2], accessed: [0u32; 2], written: [0u32; 2], size_hi: 0, size_lo: 0, r0: 0, r1: 0, name: [0u16; 260], alt: [0u16; 14] }
+    let h = Win.find_first(long(join(dir, "*")), 1i32, mut d, 0i32, 0, 2u32)
+    if h == NO_HANDLE { return .None }
+    let out: Vec<Entry> = []
+    while true {
+        if from_wide(d.name) is .Some(name) {
+            if name != "." && name != ".." {
+                out.push(Entry { name: name.clone(), attr: d.attr, size: (d.size_hi.to_u64() << 32) | d.size_lo.to_u64(), written: filetime(d.written) })
+            }
+        }
+        if Win.find_next(h, mut d) == 0i32 { break }
+    }
+    let _ = Win.find_close(h)
+    .Some(out)
+}
+
+/// Total size of the files under `root`, not following links.
+pub fn tree_size(root: str, mut ui: Ui) -> u64 needs { Win } {
+    let total: u64 = 0
+    let todo: Vec<str> = [root.clone()]
+    while !todo.is_empty() && !ui.cancel {
+        let dir = todo.pop() catch { NotFound { .. } => break }
+        ui.pump()
+        if list_dir(dir) is .Some(items) {
+            for e in items {
+                if is_link_or_cloud(e.attr) { continue }
+                if is_dir(e.attr) { todo.push(join(dir, e.name)) } else { total += e.size }
+            }
+        }
+    }
+    total
+}
+
+pub const ALL_DRIVES: u32 = 0x03FF_FFFF
+
+/// The drive bit for a path such as `C:\\x`, or 0 when it has no drive letter.
+pub fn drive_bit(path: str) -> u32 {
+    if path.len() < 2 || path.byte(1) != ':' { return 0u32 }
+    let c = path.byte(0)
+    if c >= 'A' && c <= 'Z' { return 1u32 << (c - 'A').to_u32() }
+    if c >= 'a' && c <= 'z' { return 1u32 << (c - 'a').to_u32() }
+    0u32
+}
+
+pub fn drive_root(i: u64) -> str {
+    let letter = std.bytes.Bytes.new()
+    letter.push_byte('A' + i.to_u8())
+    "${letter.to_str() ?? ""}:\\"
+}
+
+/// The fixed disks in this PC, as drive bits.
+pub fn fixed_drives() -> u32 needs { Win } {
+    let mask = Win.drives()
+    let out: u32 = 0
+    for i in 0..26 {
+        let bit = 1u32 << i.to_u32()
+        if mask & bit != 0u32 && Win.drive_type(wide(drive_root(i))) == 3u32 { out = out | bit }
+    }
+    out
+}
+
+/// The things directly inside cache folder `dir` that may go: all but links and recent ones.
+pub fn cache_items(dir: str, min_days: u64, now: u64) -> Vec<Entry> needs { Win } {
+    let out: Vec<Entry> = []
+    if list_dir(dir) is .Some(items) {
+        for e in items {
+            if is_link_or_cloud(e.attr) || (min_days > 0 && age_days(now, e.written) < min_days) { continue }
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub fn cache_size(dir: str, min_days: u64, now: u64, mut ui: Ui) -> u64 needs { Win } {
+    let total: u64 = 0
+    for e in cache_items(dir, min_days, now) {
+        total += if is_dir(e.attr) { tree_size(join(dir, e.name), mut ui) } else { e.size }
+    }
+    total
+}
+
+fn browser_name(path: str) -> str { if path.starts_with("Google") { "Chrome" } else if path.starts_with("Micro") { "Edge" } else { "Brave" } }
+
+/// Folders that programs refill by themselves.
+pub fn known_caches() -> Vec<CacheSpec> needs { Win } {
+    let out: Vec<CacheSpec> = []
+    let local = env_var("LOCALAPPDATA")
+    let roaming = env_var("APPDATA")
+    let temp = env_var("TEMP")
+    let shared = env_var("PROGRAMDATA")
+    let home = env_var("USERPROFILE")
+    if !temp.is_empty() {
+        out.push(CacheSpec { path: full_name(temp), title: "Temporary files", why: "Temporary files older than 2 days", min_days: 2 })
+    }
+    if !shared.is_empty() {
+        out.push(CacheSpec { path: join(shared, "reaConverter8\\temp"), title: "reaConverter temporary files", why: "reaConverter temporary files older than 2 days", min_days: 2 })
+    }
+    if !shared.is_empty() {
+        out.push(CacheSpec { path: join(shared, "NVIDIA Corporation\\NVIDIA App\\UpdateFramework\\ota-artifacts\\grd"), title: "NVIDIA driver downloads", why: "Downloaded NVIDIA drivers, already installed or replaced", min_days: 14 })
+    }
+    if !home.is_empty() {
+        out.push(CacheSpec { path: join(home, "AppData\\LocalLow\\NVIDIA\\DXCache"), title: "NVIDIA shader cache (games)", why: "NVIDIA shader cache, rebuilt by games", min_days: 0 })
+    }
+    if !local.is_empty() {
+        let list: [(str, str, str); 20] = [
+            ("CrashDumps", "Crash reports", "Old crash reports"),
+            ("D3DSCache", "DirectX shader cache", "Graphics shader cache, rebuilt by games"),
+            ("NVIDIA\\DXCache", "NVIDIA shader cache (DirectX)", "NVIDIA shader cache, rebuilt by games"),
+            ("NVIDIA\\GLCache", "NVIDIA shader cache (OpenGL)", "NVIDIA shader cache, rebuilt by games"),
+            ("npm-cache", "npm cache", "npm package cache, downloaded again when needed"),
+            ("pip\\cache", "pip cache", "Python package cache, downloaded again when needed"),
+            ("uv\\cache", "uv cache", "Python (uv) package cache, downloaded again when needed"),
+            ("node-gyp\\Cache", "node-gyp cache", "Node build headers, downloaded again when needed"),
+            ("electron\\Cache", "Electron cache", "Electron downloads, downloaded again when needed"),
+            ("electron-builder\\Cache", "Electron build tools", "Electron build tools, downloaded again when needed"),
+            ("deno", "Deno cache", "Deno module cache, downloaded again when needed"),
+            ("UnrealEngine\\Common\\DerivedDataCache", "Unreal asset cache", "Unreal shader and asset cache, rebuilt by the editor"),
+            ("Unity\\cache", "Unity package cache", "Unity package cache, downloaded again when needed"),
+            ("Steam\\htmlcache", "Steam web cache", "Steam's web page cache"),
+            ("Microsoft\\Windows\\INetCache", "Windows web cache", "Windows web cache"),
+            ("Discord\\Cache", "Discord cache", "Discord cache"),
+            ("SquirrelTemp", "Leftover app updates", "Leftover app update files"),
+            ("Downloaded Installations", "Leftover installers", "Installer copies left behind by setup programs"),
+            ("CapCut\\User Data\\Cache", "CapCut cache", "CapCut cache (close CapCut first). Effects and stock media download again"),
+            ("blood\\cache", "Blood compiler cache", "Blood compiler cache, rebuilt when needed"),
+        ]
+        for (sub, title, why) in list { out.push(CacheSpec { path: join(local, sub), title: title.clone(), why: why.clone(), min_days: 0 }) }
+        for browser in ["Google\\Chrome\\User Data", "Microsoft\\Edge\\User Data", "BraveSoftware\\Brave-Browser\\User Data"] {
+            let root = join(local, browser)
+            if list_dir(root) is .Some(profiles) {
+                for p in profiles {
+                    if !is_dir(p.attr) || !(p.name == "Default" || p.name.starts_with("Profile ")) { continue }
+                    for sub in ["Cache", "Code Cache", "GPUCache"] {
+                        out.push(CacheSpec { path: join(join(root, p.name), sub), title: "${browser_name(browser)} $sub (${p.name})", why: "Browser cache (close the browser first)", min_days: 0 })
+                    }
+                }
+            }
+        }
+        let epic = join(local, "EpicGamesLauncher\\Saved")
+        if list_dir(epic) is .Some(items) {
+            for e in items {
+                if is_dir(e.attr) && e.name.starts_with("webcache") {
+                    out.push(CacheSpec { path: join(epic, e.name), title: "Epic Games web cache", why: "Epic Games Launcher web cache", min_days: 0 })
+                }
+            }
+        }
+    }
+    if !roaming.is_empty() {
+        for (sub, title, why) in [
+            ("Adobe\\Common\\Media Cache Files", "Adobe media cache", "Adobe media cache, rebuilt when a project opens"),
+            ("Adobe\\Common\\Media Cache", "Adobe media cache index", "Adobe media cache index, rebuilt when a project opens"),
+            ("discord\\Cache", "Discord cache", "Discord cache (close Discord first)"),
+            ("discord\\Code Cache", "Discord code cache", "Discord cache (close Discord first)"),
+            ("discord\\GPUCache", "Discord GPU cache", "Discord cache (close Discord first)"),
+        ] {
+            out.push(CacheSpec { path: join(roaming, sub), title: title.clone(), why: why.clone(), min_days: 0 })
+        }
+    }
+    out
+}
+
+fn add_cache(mut s: Scan, listed: CacheSpec, under: Option<u64>, mut ui: Ui) needs { Win } {
+    // A parent folder may be a link: use the real place, so nothing is counted twice.
+    let spec = CacheSpec { path: real_path(listed.path), title: listed.title.clone(), why: listed.why.clone(), min_days: listed.min_days, kind: listed.kind }
+    if Win.attributes(long(listed.path)) & 0x400u32 != 0u32 { return }
+    if s.drives & drive_bit(spec.path) == 0u32 { return }
+    // A cache folder that is itself a link points somewhere we did not choose: leave it.
+    let attr = Win.attributes(long(spec.path))
+    if attr == 0xFFFF_FFFFu32 || !is_dir(attr) || is_link_or_cloud(attr) { return }
+    if !s.skip.insert(std.text.ascii_lower_str(spec.path)) { return }
+    ui.status("Measuring ${spec.path}")
+    let size = cache_size(spec.path, spec.min_days, s.now, mut ui)
+    if size >= MIN_CACHE && !ui.cancel {
+        let parent = match under {
+            .Some(p) => p,
+            .None => {
+                let d = drive_node(mut s, spec.path)
+                child_node(mut s, "App caches", "", d)
+            },
+        }
+        let title = if spec.title.is_empty() { base_name(spec.path) } else { spec.title.clone() }
+        let node = add_node(mut s, title, spec.path, parent, size, .Cache)
+        s.rows.push(Row { kind: spec.kind, title, node, path: spec.path.clone(), size, why: spec.why.clone(), min_days: spec.min_days })
+    }
+}
+
+/// Unreal, Unity and Node projects keep rebuildable folders beside files that can't be replaced.
+/// Returns only those folders. The rest of a game project is never listed.
+pub fn project_caches(dir: str, items: [Entry]) -> (bool, Vec<CacheSpec>) {
+    let unreal = false
+    let assets = false
+    let settings = false
+    let node = false
+    for e in items {
+        if is_dir(e.attr) {
+            if e.name == "Assets" { assets = true }
+            if e.name == "ProjectSettings" { settings = true }
+        } else {
+            if e.name.ends_with(".uproject") { unreal = true }
+            if e.name == "package.json" { node = true }
+        }
+    }
+    let unity = assets && settings
+    let out: Vec<CacheSpec> = []
+    for e in items {
+        if !is_dir(e.attr) || is_link_or_cloud(e.attr) { continue }
+        let why = match e.name {
+            "DerivedDataCache" | "Intermediate" if unreal => "Unreal rebuilds this (close Unreal first)",
+            "Library" if unity => "Unity rebuilds this, slowly (close Unity first)",
+            "node_modules" if node => "Comes back with: npm install",
+            _ => "",
+        }
+        if !why.is_empty() { out.push(CacheSpec { path: join(dir, e.name), title: "${base_name(dir)}: ${e.name}", why, min_days: 0, kind: .DevCache }) }
+    }
+    (unreal || unity, out)
+}
+
+/// Cache folders that keep one name wherever a program was told to put them.
+/// Returns a title and a reason, or two empty strings for any other folder.
+pub fn cache_by_name(path: str) -> (str, str) {
+    let p = std.text.ascii_lower_str(path)
+    let n = base_name(p)
+    if n == "deriveddatacache" { return ("Unreal asset cache", "Rebuilt by the editor (close Unreal first)") }
+    if n == "_cacache" { return ("npm cache", "npm package cache, downloaded again when needed") }
+    if p.ends_with("\\pip\\http-v2") { return ("pip cache", "Python package cache, downloaded again when needed") }
+    if n.starts_with("disk cache - ") && n.ends_with(".noindex") { return ("After Effects disk cache", "Preview cache (close After Effects first)") }
+    ("", "")
+}
+
+/// True for files that are parts of software, wherever they are: libraries, plug-ins, game data.
+pub fn is_program_part(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    for e in [".dll", ".so", ".aex", ".lib", ".a", ".node", ".pdb", ".pak", ".ucas", ".psarc"] { if n.ends_with(e) { return true } }
+    n.contains(".so.")
+}
+
+/// True if `items` looks like an installed or unpacked program: its big files belong to it.
+/// An `Engine` folder marks the Unreal Engine itself and games built with it.
+pub fn is_program_folder(items: [Entry]) -> bool {
+    for e in items {
+        if is_dir(e.attr) {
+            if e.name == "Engine" { return true }
+            continue
+        }
+        let n = std.text.ascii_lower_str(e.name)
+        if n.ends_with(".exe") || n.ends_with(".dll") { return true }
+    }
+    false
+}
+
+/// Folders where loose installers are normal, so an .exe there does not mark a program.
+fn is_loose_folder(s: Scan, dir: str) -> bool {
+    if dir.len() <= 3 || is_under(dir, s.downloads) { return true }
+    match std.text.ascii_lower_str(base_name(dir)) {
+        "downloads" | "desktop" | "documents" | "videos" | "pictures" | "music" => true,
+        _ => false,
+    }
+}
+
+/// Files with these endings at a drive's top level belong to Windows.
+fn is_system_file(e: Entry) -> bool {
+    match std.text.ascii_lower_str(e.name) {
+        "pagefile.sys" | "hiberfil.sys" | "swapfile.sys" => true,
+        _ => is_system(e.attr),
+    }
+}
+
+struct Todo { path: str, node: u64 }
+
+fn walk(mut s: Scan, root: str, mut ui: Ui) needs { Win } {
+    let top = if root.len() == 3 { drive_node(mut s, root) } else { child_node(mut s, base_name(root), root, 0) }
+    let todo: Vec<Todo> = [Todo { path: root.clone(), node: top }]
+    while !todo.is_empty() && !ui.cancel {
+        let at = todo.pop() catch { NotFound { .. } => break }
+        let dir = at.path.clone()
+        ui.pump()
+        ui.status("Scanning (${s.seen} files)  $dir")
+        let found = list_dir(dir)
+        if found is .None { s.unreadable += 1 }
+        if found is .Some(items) {
+            let (project, caches) = project_caches(dir, items)
+            for c in caches { add_cache(mut s, c, .Some(at.node), mut ui) }
+            if project {
+                if s.nodes[at.node].path == dir { s.nodes[at.node].cat = .Code }
+                continue
+            }
+            if !is_loose_folder(s, dir) && is_program_folder(items) { continue }
+            let parent_cat = s.nodes[at.node].cat
+            for e in items {
+                if is_link_or_cloud(e.attr) { continue }
+                let path = join(dir, e.name)
+                if is_dir(e.attr) {
+                    let (title, why) = cache_by_name(path)
+                    if !why.is_empty() { add_cache(mut s, CacheSpec { path: path.clone(), title, why, min_days: 0 }, .Some(at.node), mut ui) }
+                    if !is_protected_name(e.name) && !s.skip.contains(std.text.ascii_lower_str(path)) {
+                        let node = if s.nodes[at.node].depth < MAX_DEPTH { add_node(mut s, e.name, path, at.node, 0, category(e.name, true, parent_cat)) } else { at.node }
+                        todo.push(Todo { path, node })
+                    }
+                } else {
+                    s.seen += 1
+                    if e.size >= MIN_FILE && !is_system_file(e) && !is_program_part(e.name) {
+                        let download = is_under(path, s.downloads)
+                        let node = add_node(mut s, e.name, path, at.node, e.size, category(e.name, false, parent_cat))
+                        s.files.push(FileRec { path, size: e.size, written: e.written, download, node })
+                    } else {
+                        s.nodes[at.node].size += e.size
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Open { handle: u64, id: (u32, u32, u32) }
+
+fn open_read(path: str) -> Option<Open> needs { Win } {
+    let h = Win.create_file(long(path), 0x8000_0000u32, 7u32, 0, 3u32, 0x0800_0000u32, 0)
+    if h == NO_HANDLE { return .None }
+    let i = HandleInfo {}
+    let _ = Win.handle_info(h, mut i)
+    .Some(Open { handle: h, id: (i.volume, i.index_hi, i.index_lo) })
+}
+
+fn read_at(h: u64, at: u64, mut buf: Vec<u8>) -> u64 needs { Win } {
+    if Win.seek(h, at.to_i64(), 0, 0u32) == 0i32 { return 0 }
+    let got: u32 = 0
+    let room = buf.len().to_u32()
+    if Win.read_file(h, mut buf, room, mut got, 0) == 0i32 { return 0 }
+    got.to_u64()
+}
+
+fn same_at(a: u64, b: u64, at: u64, want: u64, mut x: Vec<u8>, mut y: Vec<u8>) -> bool needs { Win } {
+    let n = read_at(a, at, mut x)
+    let m = read_at(b, at, mut y)
+    let ok = n >= want && m >= want
+    ok && Win.same_bytes(x, y, want) == want
+}
+
+/// Compares two files of `size` bytes byte for byte. Two names for the same file on disk
+/// (hard links) are not duplicates, since removing one frees nothing.
+pub fn same_content(a: str, b: str, size: u64, mut ui: Ui) -> bool needs { Win } {
+    let fa = open_read(a)
+    let fb = open_read(b)
+    let same = match (fa, fb) {
+        (.Some(p), .Some(q)) => {
+            let ok = p.id != q.id
+            if ok && size > 0 {
+                // Look at the middle and the end first: most files that differ, differ there.
+                let small: Vec<u8> = Vec.filled(65536, 0u8)
+                let small2: Vec<u8> = Vec.filled(65536, 0u8)
+                let n = std.num.min(size, 65536)
+                ok = same_at(p.handle, q.handle, (size - n) / 2, n, mut small, mut small2) && same_at(p.handle, q.handle, size - n, n, mut small, mut small2)
+            }
+            if ok {
+                let x: Vec<u8> = Vec.filled(4 * MB, 0u8)
+                let y: Vec<u8> = Vec.filled(4 * MB, 0u8)
+                let at: u64 = 0
+                while ok && at < size {
+                    ui.pump()
+                    let n = std.num.min(size - at, 4 * MB)
+                    ok = !ui.cancel && same_at(p.handle, q.handle, at, n, mut x, mut y)
+                    at += n
+                }
+            }
+            ok
+        },
+        _ => false,
+    }
+    if fa is .Some(p) { let _ = Win.close(p.handle) }
+    if fb is .Some(q) { let _ = Win.close(q.handle) }
+    same
+}
+
+/// The copy to keep: one outside Downloads if there is one, else the oldest.
+pub fn better_to_keep(a: FileRec, b: FileRec) -> bool {
+    if a.download != b.download { return b.download }
+    if a.written != b.written { return a.written < b.written }
+    a.path.len() < b.path.len()
+}
+
+fn find_duplicates(mut s: Scan, mut used: Set<u64>, mut ui: Ui) needs { Win } {
+    s.files.sort_by { (a: FileRec, b: FileRec) -> Ordering => b.size.cmp(a.size) }
+    let i: u64 = 0
+    while i < s.files.len() && !ui.cancel {
+        let size = s.files[i].size
+        let end = i + 1
+        while end < s.files.len() && s.files[end].size == size { end += 1 }
+        // Split files i..end, all one size, into sets with identical content.
+        let left: Vec<u64> = []
+        for k in i..end { left.push(k) }
+        while left.len() > 1 && !ui.cancel {
+            let best = left[0]
+            for k in left { if better_to_keep(s.files[k], s.files[best]) { best = k } }
+            let rest: Vec<u64> = []
+            for k in left {
+                if k == best { continue }
+                ui.status("Comparing ${s.files[k].path}")
+                if same_content(s.files[best].path, s.files[k].path, size, mut ui) {
+                    let _ = used.insert(best)
+                    let _ = used.insert(k)
+                    s.rows.push(Row { kind: .Duplicate, title: base_name(s.files[k].path), node: s.files[k].node, path: s.files[k].path.clone(), size, why: "Same as ${s.files[best].path}", keep: s.files[best].path.clone(), written: s.files[k].written })
+                } else {
+                    rest.push(k)
+                }
+            }
+            left = move rest
+        }
+        i = end
+    }
+}
+
+fn add_node(mut s: Scan, name: str, path: str, parent: u64, size: u64, cat: Cat) -> u64 {
+    let depth = s.nodes[parent].depth + 1
+    s.nodes.push(Node { name: name.clone(), path: path.clone(), parent, size, cat, depth })
+    s.nodes.len() - 1
+}
+
+/// The child of `parent` called `name`, made if it is missing. For the few tiles near the top.
+fn child_node(mut s: Scan, name: str, path: str, parent: u64) -> u64 {
+    for i in 1..s.nodes.len() {
+        if s.nodes[i].parent == parent && s.nodes[i].name == name { return i }
+    }
+    add_node(mut s, name, path, parent, 0, .Other)
+}
+
+fn drive_node(mut s: Scan, path: str) -> u64 {
+    let root = path[0..3].clone()
+    child_node(mut s, root, root, 0)
+}
+
+/// The colour group for a folder or file; anything not recognised keeps its parent's.
+pub fn category(name: str, folder: bool, parent: Cat) -> Cat {
+    let n = std.text.ascii_lower_str(name)
+    if folder {
+        return match n {
+            "videos" | "pictures" | "music" | "documents" | "movies" | "movies & shows" | "exported clips" => .Media,
+            "downloads" => .Download,
+            _ => parent,
+        }
+    }
+    for e in [".iso", ".img", ".zip", ".7z", ".rar", ".gz", ".exe", ".msi", ".vhdx", ".qcow2"] { if n.ends_with(e) { return .Archive } }
+    for e in [".mp4", ".mov", ".mkv", ".avi", ".mp3", ".wav", ".jpg", ".png", ".psd", ".stl", ".3mf", ".blend", ".pdf"] { if n.ends_with(e) { return .Media } }
+    parent
+}
+
+/// Adds each tile's size to the folders above it.
+pub fn add_up(mut nodes: Vec<Node>) {
+    let i = nodes.len()
+    while i > 1 {
+        i -= 1
+        let size = nodes[i].size
+        let p = nodes[i].parent
+        nodes[p].size += size
+    }
+}
+
+/// Scans the chosen `drives`. `only` limits it to one folder instead (used for testing).
+/// Duplicates are looked for among the chosen drives only.
+pub fn run_scan(only: str, drives: u32, mut ui: Ui) -> Scan needs { Win } {
+    let now: u64 = 0
+    Win.system_time(mut now)
+    let s = Scan { nodes: [Node { name: "This PC", path: "", parent: 0 }], rows: [], files: [], skip: Set.new<str>(), downloads: if only.is_empty() { downloads_folder() } else { join(only, "Downloads") }, now, drives: if only.is_empty() { drives } else { ALL_DRIVES } }
+    if only.is_empty() {
+        for c in known_caches() { if !ui.cancel { add_cache(mut s, c, .None, mut ui) } }
+        let mask = fixed_drives() & drives
+        for i in 0..26 {
+            if mask & (1u32 << i.to_u32()) != 0u32 && !ui.cancel { walk(mut s, drive_root(i), mut ui) }
+        }
+    } else {
+        walk(mut s, only, mut ui)
+    }
+    let used: Set<u64> = Set.new<u64>()
+    find_duplicates(mut s, mut used, mut ui)
+    for i in 0..s.files.len() {
+        if used.contains(i) { continue }
+        let f = s.files[i].clone()
+        let days = age_days(s.now, f.written)
+        if f.download && days >= OLD_DOWNLOAD_DAYS {
+            s.rows.push(Row { kind: .Download, title: base_name(f.path), node: f.node, path: f.path.clone(), size: f.size, why: "In Downloads, unchanged for $days days", written: f.written })
+        } else if f.size >= MIN_LARGE {
+            s.rows.push(Row { kind: .Large, title: base_name(f.path), node: f.node, path: f.path.clone(), size: f.size, why: "Last changed $days days ago. Only remove it if you know what it is", written: f.written })
+        }
+    }
+    add_up(mut s.nodes)
+    s.rows.sort_by { (a: Row, b: Row) -> Ordering => b.size.cmp(a.size) }
+    s
+}

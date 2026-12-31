@@ -1,0 +1,17 @@
+/// Permanent delete, on throwaway files.
+namespace cleanup
+
+test "erase keeps recent files when asked and removes them otherwise" {
+    provide { std.sys.Host, Win } {
+        let dir = join(env_var("TEMP"), "pc-cleanup-test-${Win.ticks()}")
+        std.sys.Fs.make_dir_all(join(dir, "sub"))?
+        std.sys.write_text(join(dir, "sub\\new.txt"), "x")?
+        let now: u64 = 0
+        Win.system_time(mut now)
+        let ui = Ui { headless: true }
+        assert !erase(dir, 16u32, 0, 2, now, mut ui)
+        assert exists(join(dir, "sub\\new.txt"))
+        assert erase(dir, 16u32, 0, 0, now, mut ui)
+        assert !exists(dir)
+    }
+}

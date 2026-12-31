@@ -1,0 +1,368 @@
+/// PC Cleanup: pick drives, scan, tick what to remove, and the Recycle Bin takes it.
+///
+/// The window procedure keeps no state. It copies the finished picture to the screen and posts
+/// resizes and closing to the message loop, which owns the `Ui` (see ui.blood).
+namespace cleanup
+
+const WM_APP_REDRAW: u32 = 0x8001
+const WM_APP_CLOSE: u32 = 0x8002
+const TITLE: str = "PC Cleanup"
+
+/// Handles waiting window messages, so the window stays alive during long jobs.
+pub fn Ui.pump(mut ui: Ui) needs { Win } {
+    if ui.headless { return }
+    let m = Msg {}
+    while Win.peek_message(mut m, 0, 0u32, 0u32, 1u32) != 0i32 {
+        if m.message == WM_APP_CLOSE {
+            ui.cancel = true
+            ui.quit = true
+        } else if input(mut ui, m) is .Scan {
+            ui.cancel = true // during a job this button says Stop
+        } else {
+            let _ = Win.dispatch(m)
+        }
+    }
+}
+
+/// Shows progress, at most five times a second.
+pub fn Ui.status(mut ui: Ui, text: str) needs { Win } {
+    if ui.headless { return }
+    let t = Win.ticks()
+    if t < ui.last_status + 200 { return }
+    ui.last_status = t
+    ui.say(text)
+}
+
+pub fn Ui.say(mut ui: Ui, text: str) needs { Win } {
+    ui.message = text.clone()
+    ui.render()
+}
+
+@c_fn("cleanup_wndproc")
+pub fn wndproc(h: u64, m: u32, w: u64, l: i64) -> i64 {
+    provide { Win } {
+        match m {
+            0x000Fu32 => { // WM_PAINT
+                let p = Paint {}
+                let dc = Win.begin_paint(h, mut p)
+                let from = Win.get_long(h, -21)
+                let r = Rect {}
+                let _ = Win.client_rect(h, mut r)
+                if from != 0 { let _ = Win.bit_blt(dc, 0, 0, r.right, r.bottom, from, 0, 0, 0x00CC_0020u32) }
+                let _ = Win.end_paint(h, p)
+                0
+            },
+            0x0014u32 => 1, // WM_ERASEBKGND: painting covers it all
+            0x0005u32 | 0x0232u32 => { // WM_SIZE, WM_EXITSIZEMOVE
+                let _ = Win.post(h, WM_APP_REDRAW, 0, 0)
+                0
+            },
+            0x0010u32 => { // WM_CLOSE
+                let _ = Win.post(h, WM_APP_CLOSE, 0, 0)
+                0
+            },
+            _ => Win.def_proc(h, m, w, l),
+        }
+    }
+}
+
+/// Moves the keyboard focus to the next (or previous) thing that can be pressed.
+fn step_focus(mut ui: Ui, back: bool) {
+    let n = ui.hits.len()
+    if n == 0 { return }
+    let at: u64 = if back { 0 } else { n - 1 }
+    for i in 0..n { if ui.hits[i].act == ui.focus.act && ui.hits[i].arg == ui.focus.arg { at = i } }
+    ui.focus = ui.hits[if back { (at + n - 1) % n } else { (at + 1) % n }]
+}
+
+/// Applies mouse and keyboard input to the view. Returns the action for the loop to run, with
+/// its argument in `ui.focus` or `ui.hover`.
+fn input(mut ui: Ui, m: Msg) -> Act needs { Win } {
+    if m.message == WM_APP_REDRAW {
+        ui.render()
+        return .None
+    }
+    if m.hwnd != ui.window { return .None }
+    let x = (m.lparam & 0xFFFFi64).to_u16().to_i16().to_i32()
+    let y = ((m.lparam >> 16i64) & 0xFFFFi64).to_u16().to_i16().to_i32()
+    let pressed = Hit { area: Box { x: 0, y: 0, w: 0, h: 0 }, act: .None, arg: 0 }
+    match m.message {
+        0x0200u32 => { // WM_MOUSEMOVE
+            let h = ui.at(x, y)
+            if !(h.act == ui.hover.act && h.arg == ui.hover.arg) {
+                ui.hover = h
+                ui.render()
+            }
+        },
+        0x0201u32 | 0x0203u32 => { // click; the second click of a double-click counts too
+            ui.focus.act = .None
+            pressed = ui.at(x, y)
+        },
+        0x020Au32 => { // WM_MOUSEWHEEL
+            let delta = ((m.wparam >> 16) & 0xFFFF).to_u16().to_i16().to_i32()
+            ui.scroll = std.num.clamp(ui.scroll - delta * ui.dpi / 96, 0, ui.scroll_max)
+            ui.render()
+        },
+        0x0100u32 => match m.wparam { // WM_KEYDOWN
+            0x09 => { // Tab, with Shift for backwards
+                step_focus(mut ui, Win.key_state(0x10) < 0i16)
+                ui.render()
+            },
+            0x20 | 0x0D => { pressed = ui.focus },
+            0x21 | 0x22 | 0x26 | 0x28 => { // Page Up, Page Down, Up, Down
+                let by = ui.dpi * (if m.wparam < 0x23 { 400 } else { 68 }) / 96
+                ui.scroll = std.num.clamp(if m.wparam == 0x21 || m.wparam == 0x26 { ui.scroll - by } else { ui.scroll + by }, 0, ui.scroll_max)
+                ui.render()
+            },
+            0x08 => { // Backspace: up one folder
+                if ui.view != 0 { ui.view = ui.nodes[ui.view].parent }
+                ui.render()
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    let i = pressed.arg
+    match pressed.act {
+        .None => return .None,
+        .Drive => { ui.drives[i].on = !ui.drives[i].on },
+        .ByCategory => { ui.cleanup_view = false },
+        .ByCleanup => { ui.cleanup_view = true },
+        .Open => { if i == 0 || has_kids(ui, i) { ui.view = i } },
+        .Tick => { if !ui.busy { ui.ticks[i] = !ui.ticks[i] } },
+        .SelectSafe => { for k in 0..ui.rows.len() { ui.ticks[k] = ui.rows[k].kind.is_safe() } },
+        .Clear => { for k in 0..ui.rows.len() { ui.ticks[k] = false } },
+        .Reveal => {
+            let path = ui.rows[i].path.clone()
+            let _ = Win.shell_execute(ui.window, wide("open"), wide("explorer.exe"), wide("/select,\"$path\""), 0, 1)
+        },
+        .Scan | .Remove | .Erase | .EmptyBin => return pressed.act,
+    }
+    ui.render()
+    .None
+}
+
+fn make_font(dpi: i32, size: i32, weight: i32, face: str) -> u64 needs { Win } {
+    Win.create_font(-(size * dpi / 96), 0, 0, 0, weight, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 5u32, 0u32, wide(face))
+}
+
+fn read_drives(mut ui: Ui) needs { Win } {
+    let mask = fixed_drives()
+    let fresh: Vec<Drive> = []
+    for i in 0..26 {
+        let bit = 1u32 << i.to_u32()
+        if mask & bit == 0u32 { continue }
+        let root = drive_root(i)
+        let free: u64 = 0
+        let total: u64 = 0
+        let _ = Win.free_space(wide(root), mut free, mut total, 0)
+        let on = true
+        for d in ui.drives { if d.bit == bit { on = d.on } }
+        fresh.push(Drive { bit, name: root[0..2].clone(), free, total: std.num.max(total, free), on })
+    }
+    ui.drives = move fresh
+}
+
+fn open_window(mut ui: Ui) -> bool needs { Win, ProcSym } {
+    let token: u64 = 0
+    if Win.gdip_start(mut token, GdipInput {}, 0) != 0i32 { return false }
+    let inst = Win.module(0)
+    let cls = c_text("PcCleanupWindow", 0)
+    let proc = std.ffi.CFn.raw(ProcSym.entry())
+    let _ = Win.register(WndClass { proc, instance: inst, icon: Win.load_icon(inst, 1), cursor: Win.load_cursor(0, 32512), background: 0, name: cls })
+    ui.dpi = Win.dpi().to_i32()
+    for (size, weight, face) in [(12i32, 400i32, "Segoe UI"), (13, 400, "Segoe UI"), (13, 400, "Segoe UI Semibold"), (15, 400, "Segoe UI Semibold"), (14, 400, "Consolas"), (14, 700, "Consolas"), (25, 700, "Consolas"), (12, 400, "Consolas")] {
+        ui.fonts.push(make_font(ui.dpi, size, weight, face))
+    }
+    read_drives(mut ui)
+    ui.message = "Scanning never deletes anything."
+    let w = std.num.min(1220 * ui.dpi / 96, Win.metric(0) - 40)
+    let h = std.num.min(860 * ui.dpi / 96, Win.metric(1) - 90)
+    let any = 0x8000_0000u32.to_i32()
+    // WS_OVERLAPPEDWINDOW
+    ui.window = Win.create(0u32, wide("PcCleanupWindow"), wide(TITLE), 0x00CF_0000u32, any, any, w, h, 0, 0, inst, 0)
+    if ui.window == 0 { return false }
+    ui.render()
+    let _ = Win.show(ui.window, 1)
+    let _ = Win.update(ui.window)
+    true
+}
+
+/// Starts a job: only Stop works until `end_job`.
+fn begin_job(mut ui: Ui) {
+    ui.cancel = false
+    ui.busy = true
+}
+
+fn end_job(mut ui: Ui) needs { Win } {
+    ui.busy = false
+    ui.cancel = false
+    ui.hover.act = .None
+    read_drives(mut ui)
+}
+
+fn do_scan(mut ui: Ui, only: str) needs { Win } {
+    let chosen: u32 = 0
+    for d in ui.drives { if d.on { chosen = chosen | d.bit } }
+    if only.is_empty() && chosen == 0u32 {
+        ui.say("Tick at least one drive first.")
+        return
+    }
+    ui.rows = []
+    ui.ticks = []
+    ui.nodes = []
+    ui.view = 0
+    ui.scroll = 0
+    ui.scanned = 0
+    begin_job(mut ui)
+    ui.render()
+    let s = run_scan(only, chosen, mut ui)
+    let stopped = ui.cancel
+    end_job(mut ui)
+    ui.ticks = Vec.filled(s.rows.len(), false)
+    ui.scanned = if only.is_empty() { chosen } else { drive_bit(only) }
+    let head = if stopped { "Stopped early. " } else { "" }
+    ui.message = "${head}Checked ${s.seen} files. Nothing is ticked until you tick it."
+    let Scan { rows, nodes, .. } = move s
+    ui.rows = move rows
+    ui.nodes = move nodes
+    // With one drive or folder there is nothing to choose at the top, so start inside it.
+    let tops: u64 = 0
+    let first: u64 = 0
+    for i in 1..ui.nodes.len() {
+        if ui.nodes[i].parent == 0 {
+            tops += 1
+            first = i
+        }
+    }
+    if tops == 1 { ui.view = first }
+    ui.render()
+}
+
+/// Takes `size` off a tile and every folder above it.
+fn shrink(mut ui: Ui, node: u64, size: u64) {
+    let at = node
+    while true {
+        let have = ui.nodes[at].size
+        ui.nodes[at].size = if have > size { have - size } else { 0 }
+        if at == 0 { break }
+        at = ui.nodes[at].parent
+    }
+}
+
+/// Removes the ticked rows after asking: for good if `forever`, else to the Recycle Bin.
+fn do_remove(mut ui: Ui, forever: bool) needs { Win } {
+    let (n, size) = ui.selected()
+    if n == 0 { return }
+    let review: u64 = 0
+    for i in 0..ui.rows.len() { if ui.ticks[i] && ui.rows[i].kind is .Large { review += 1 } }
+    let note = if review > 0 { "\n\n$review of them are large files that may be the only copy." } else { "" }
+    let ask = if forever { "Permanently delete $n ticked items (${human(size)})?$note\n\nThis CANNOT be undone. They do not go to the Recycle Bin.\n\nCache folders are emptied, not removed." } else { "Move $n ticked items (${human(size)}) to the Recycle Bin?$note\n\nYou can restore them from there until you empty it. Cache folders are emptied, not removed." }
+    // OK/Cancel, warning or question icon, Cancel is the default
+    if Win.message_box(ui.window, wide(ask), wide(TITLE), if forever { 0x131u32 } else { 0x121u32 }) != 1i32 { return }
+    begin_job(mut ui)
+    let rows = ui.rows.clone()
+    let picked = ui.ticks.clone()
+    let left: Vec<Row> = []
+    let moved: u64 = 0
+    let skipped: u64 = 0
+    let now: u64 = 0
+    Win.system_time(mut now)
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if !picked[i] || ui.cancel {
+            left.push(r)
+            continue
+        }
+        ui.say(if forever { "Deleting: ${r.path}" } else { "Moving to the Recycle Bin: ${r.path}" })
+        match remove_row(r, forever, mut ui) {
+            .Done => {
+                moved += r.size
+                shrink(mut ui, r.node, r.size)
+            },
+            .Partly => {
+                // Measure what is left even after Stop, which otherwise ends measuring too.
+                let stopped = ui.cancel
+                ui.cancel = false
+                let rest = cache_size(r.path, r.min_days, now, mut ui)
+                ui.cancel = ui.cancel || stopped
+                let gone = if r.size > rest { r.size - rest } else { 0 }
+                moved += gone
+                shrink(mut ui, r.node, gone)
+                skipped += 1
+                if rest >= MB { left.push(Row { size: rest, why: if stopped { "Stopped before it was finished" } else { "Partly kept: in use, or changed recently" }, ..r }) }
+            },
+            .Changed => {
+                skipped += 1
+                left.push(Row { why: "Skipped: it changed since the scan. Scan again", ..r })
+            },
+            .Failed => {
+                skipped += 1
+                left.push(Row { why: "Could not be removed: in use, or no permission", ..r })
+            },
+        }
+    }
+    ui.ticks = Vec.filled(left.len(), false)
+    ui.rows = move left
+    end_job(mut ui)
+    let tail = if skipped > 0 { " Skipped or only partly removed: $skipped." } else { "" }
+    ui.say(if forever { "Permanently deleted ${human(moved)}. That space is free now.$tail" } else { "Moved ${human(moved)} to the Recycle Bin.$tail Empty the bin to get the space back." })
+}
+
+/// `--report FILE [FOLDER | --drives CD]`: scans without a window and writes the list as tab-separated text.
+fn report(file: str, only: str, drives: u32) needs { Win, std.sys.Fs } fails { std.sys.IoError } {
+    let ui = Ui { headless: true }
+    let s = run_scan(only, drives, mut ui)
+    let out = std.bytes.Bytes.new()
+    for r in s.rows { out.push_str("${r.size}\t${r.kind.label()}\t${r.path}\t${r.why}\n") }
+    out.push_str("# ${s.seen} files, ${s.unreadable} folders not readable\n")
+    std.sys.Fs.write(file, std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    provide { std.Unsafe, Win, Sys, Com, ProcSym } {
+        // Keeps the window procedure in the build: elsewhere only its symbol is named.
+        if false { let _ = wndproc(0, 0u32, 0, 0) }
+        let args = std.os.args()
+        if is_setup() { return setup(args) }
+        if args.len() >= 2 && args[0] == "--report" {
+            return try {
+                if args.len() > 3 && args[2] == "--drives" {
+                    let mask: u32 = 0
+                    for i in 0..args[3].len() { mask = mask | drive_bit("${args[3][i..i + 1]}:") }
+                    report(args[1], "", mask)?
+                } else {
+                    report(args[1], if args.len() > 2 { args[2] } else { "" }, ALL_DRIVES)?
+                }
+                0
+            } catch { std.sys.IoError { .. } => 1 }
+        }
+        // `--folder FOLDER` limits the scan to one folder, for trying the app out safely.
+        let only = if args.len() >= 2 && args[0] == "--folder" { args[1].clone() } else { "" }
+        let ui = Ui {}
+        if !open_window(mut ui) { return 2 }
+        let m = Msg {}
+        while !ui.quit && Win.get_message(mut m, 0, 0u32, 0u32) > 0i32 {
+            if m.message == WM_APP_CLOSE { break }
+            match input(mut ui, m) {
+                .Scan => do_scan(mut ui, only),
+                .Remove => {
+                    do_remove(mut ui, false)
+                    ui.render()
+                },
+                .Erase => {
+                    do_remove(mut ui, true)
+                    ui.render()
+                },
+                .EmptyBin => { // Windows shows its own confirmation, with the item count
+                    let _ = Win.empty_bin(ui.window, 0, 0u32)
+                    read_drives(mut ui)
+                    ui.render()
+                },
+                _ => { let _ = Win.dispatch(m) },
+            }
+        }
+        let _ = Win.destroy(ui.window)
+        0
+    }
+}

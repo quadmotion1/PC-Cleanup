@@ -1,0 +1,183 @@
+/// Drawing helpers (GDI+ for smooth shapes, GDI for crisp text) and the treemap layout.
+namespace cleanup
+
+pub const INK: u32 = 0xFF18181B
+pub const GREY: u32 = 0xFF71717A
+pub const LINE: u32 = 0xFFE4E4E7
+pub const WHITE: u32 = 0xFFFFFFFF
+pub const PAGE: u32 = 0xFFF4F4F5
+pub const GREEN: u32 = 0xFF2F9E62
+pub const AMBER: u32 = 0xFFC2782B
+
+pub const F_SMALL: u64 = 0
+pub const F_BODY: u64 = 1
+pub const F_BOLD: u64 = 2
+pub const F_TITLE: u64 = 3
+pub const F_MONO: u64 = 4
+pub const F_MONO_BOLD: u64 = 5
+pub const F_BIG: u64 = 6
+pub const F_MONO_SMALL: u64 = 7
+
+// DrawText: one line, middle, no &-prefixes, "..." at the end
+pub const T_LEFT: u32 = 0x8824
+pub const T_RIGHT: u32 = 0x8826
+pub const T_CENTER: u32 = 0x8825
+pub const T_PATH: u32 = 0x4824 // "..." in the middle, keeping the file name
+
+@derive(Copy)
+pub struct Box { x: i32, y: i32, w: i32, h: i32 }
+
+pub fn Box.inset(b: Box, d: i32) -> Box { Box { x: b.x + d, y: b.y + d, w: b.w - 2 * d, h: b.h - 2 * d } }
+pub fn Box.has(b: Box, x: i32, y: i32) -> bool { x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h }
+
+@derive(Copy)
+pub struct Canvas { dc: u64, g: u64, dpi: i32 }
+
+pub fn Canvas.px(c: Canvas, v: i32) -> i32 { v * c.dpi / 96 }
+
+fn rounded(b: Box, radius: i32) -> u64 needs { Win } {
+    let p: u64 = 0
+    let _ = Win.gdip_path(0, mut p)
+    let d = std.num.max(std.num.min(radius * 2, std.num.min(b.w, b.h) - 1), 1).to_f32()
+    let x = b.x.to_f32()
+    let y = b.y.to_f32()
+    let r = x + (b.w - 1).to_f32() - d
+    let t = y + (b.h - 1).to_f32() - d
+    let _ = Win.gdip_arc(p, x, y, d, d, 180.0, 90.0)
+    let _ = Win.gdip_arc(p, r, y, d, d, 270.0, 90.0)
+    let _ = Win.gdip_arc(p, r, t, d, d, 0.0, 90.0)
+    let _ = Win.gdip_arc(p, x, t, d, d, 90.0, 90.0)
+    let _ = Win.gdip_close(p)
+    p
+}
+
+/// A rounded box. `border` 0 draws no outline.
+pub fn Canvas.panel(c: Canvas, b: Box, radius: i32, fill: u32, border: u32) needs { Win } {
+    if b.w < 2 || b.h < 2 { return }
+    let p = rounded(b, c.px(radius))
+    let brush: u64 = 0
+    let _ = Win.gdip_brush(fill, mut brush)
+    let _ = Win.gdip_fill_path(c.g, brush, p)
+    let _ = Win.gdip_delete_brush(brush)
+    if border != 0u32 {
+        let pen: u64 = 0
+        let _ = Win.gdip_pen(border, 1.0, 2, mut pen)
+        let _ = Win.gdip_draw_path(c.g, pen, p)
+        let _ = Win.gdip_delete_pen(pen)
+    }
+    let _ = Win.gdip_delete_path(p)
+}
+
+/// Diagonal stripes inside a rounded box: something here can be removed.
+pub fn Canvas.stripes(c: Canvas, b: Box, radius: i32, color: u32) needs { Win } {
+    if b.w < 4 || b.h < 4 { return }
+    let p = rounded(b, c.px(radius))
+    let _ = Win.gdip_clip(c.g, p, 0)
+    let pen: u64 = 0
+    let _ = Win.gdip_pen(color, 1.0, 2, mut pen)
+    let step = c.px(8)
+    let at = 0
+    while at < b.w + b.h {
+        let _ = Win.gdip_line(c.g, pen, (b.x + at).to_f32(), b.y.to_f32(), (b.x + at - b.h).to_f32(), (b.y + b.h).to_f32())
+        at += step
+    }
+    let _ = Win.gdip_no_clip(c.g)
+    let _ = Win.gdip_draw_path(c.g, pen, p)
+    let _ = Win.gdip_delete_pen(pen)
+    let _ = Win.gdip_delete_path(p)
+}
+
+pub fn Canvas.line(c: Canvas, x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32) needs { Win } {
+    let pen: u64 = 0
+    let _ = Win.gdip_pen(color, c.px(width).to_f32(), 2, mut pen)
+    let _ = Win.gdip_line(c.g, pen, x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32())
+    let _ = Win.gdip_delete_pen(pen)
+}
+
+/// Draws text and returns its width.
+pub fn Canvas.text(c: Canvas, s: str, b: Box, font: u64, color: u32, flags: u32) -> i32 needs { Win } {
+    if b.w < 4 || s.is_empty() { return 0 }
+    let _ = Win.gdip_flush(c.g, 1)
+    let _ = Win.select(c.dc, font)
+    // GDI wants 0x00BBGGRR
+    let _ = Win.text_color(c.dc, ((color & 0xFFu32) << 16u32) | (color & 0xFF00u32) | ((color >> 16u32) & 0xFFu32))
+    let w = wide(s)
+    let r = Rect { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h }
+    let _ = Win.draw_text(c.dc, w, -1, mut r, flags)
+    let z = Size {}
+    let _ = Win.text_size(c.dc, w, w.len().to_i32() - 1, mut z)
+    std.num.min(z.w, b.w)
+}
+
+pub fn Canvas.checkbox(c: Canvas, x: i32, y: i32, on: bool) needs { Win } {
+    let b = Box { x, y, w: c.px(16), h: c.px(16) }
+    c.panel(b, 4, if on { INK } else { WHITE }, if on { INK } else { 0xFFC4C4CC })
+    if on {
+        c.line(x + c.px(4), y + c.px(8), x + c.px(7), y + c.px(11), WHITE, 2)
+        c.line(x + c.px(7), y + c.px(11), x + c.px(12), y + c.px(5), WHITE, 2)
+    }
+}
+
+fn worst(row: f64, big: f64, small: f64, side: f64) -> f64 {
+    let s2 = row * row
+    std.num.max(side * side * big / s2, s2 / (side * side * small))
+}
+
+/// A squarified treemap: one box per size, filling `b`, with areas in proportion.
+/// `sizes` must be sorted, largest first, with no zeros.
+pub fn treemap(sizes: [u64], b: Box) -> Vec<Box> {
+    let out: Vec<Box> = []
+    let total: u64 = 0
+    for s in sizes { total += s }
+    if total == 0 || b.w <= 0 || b.h <= 0 { return out }
+    let scale = b.w.to_f64() * b.h.to_f64() / total.to_f64()
+    let x = b.x.to_f64()
+    let y = b.y.to_f64()
+    let w = b.w.to_f64()
+    let h = b.h.to_f64()
+    let i: u64 = 0
+    while i < sizes.len() {
+        let side = std.num.max(std.num.min(w, h), 0.001)
+        let big = sizes[i].to_f64() * scale
+        let row = big
+        let end = i + 1
+        while end < sizes.len() {
+            let next = sizes[end].to_f64() * scale
+            if worst(row + next, big, next, side) > worst(row, big, sizes[end - 1].to_f64() * scale, side) { break }
+            row += next
+            end += 1
+        }
+        // Lay the row along the shorter side.
+        let thick = row / side
+        let at = 0.0f64
+        for k in i..end {
+            let len = sizes[k].to_f64() * scale / std.num.max(thick, 0.001)
+            let (bx, by, bw, bh) = if w >= h { (x, y + at, thick, len) } else { (x + at, y, len, thick) }
+            let x0 = std.f64.round(bx).to_i32()
+            let y0 = std.f64.round(by).to_i32()
+            out.push(Box { x: x0, y: y0, w: std.f64.round(bx + bw).to_i32() - x0, h: std.f64.round(by + bh).to_i32() - y0 })
+            at += len
+        }
+        if w >= h {
+            x += thick
+            w -= thick
+        } else {
+            y += thick
+            h -= thick
+        }
+        i = end
+    }
+    out
+}
+
+test "a treemap fills its box in proportion" {
+    let t = treemap([600u64, 300u64, 100u64], Box { x: 0, y: 0, w: 100, h: 100 })
+    assert t.len() == 3
+    let area: i32 = 0
+    for b in t {
+        assert b.x >= 0 && b.y >= 0 && b.x + b.w <= 100 && b.y + b.h <= 100
+        area += b.w * b.h
+    }
+    assert area >= 9900 && area <= 10100
+    assert t[0].w * t[0].h >= 5900
+}
