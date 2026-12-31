@@ -18,10 +18,8 @@ pub struct BrowseInfo { owner: u64 = 0, root: u64 = 0, name: u64 = 0, title: u64
 
 pub extern service Sys {
     fn write_raw(h: u64, data: u64, n: u32, mut done: u32, over: u64) -> i32 = "WriteFile"
-    fn write(h: u64, @ptr data: [u8], n: u32, mut done: u32, over: u64) -> i32 = "WriteFile"
     fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
     fn make_dirs(h: u64, @ptr path: [u16], sec: u64) -> i32 = "SHCreateDirectoryExW"
-    fn own_path(module: u64, @ptr mut buf: [u16], n: u32) -> u32 = "GetModuleFileNameW"
     fn sleep(ms: u32) = "Sleep"
     fn find_resource(module: u64, name: u64, kind: u64) -> u64 = "FindResourceW"
     fn load_resource(module: u64, r: u64) -> u64 = "LoadResource"
@@ -29,12 +27,6 @@ pub extern service Sys {
     fn resource_size(module: u64, r: u64) -> u32 = "SizeofResource"
     fn load_image(inst: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
     fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
-    fn reg_create(root: u64, @ptr sub: [u16], r: u32, cls: u64, opt: u32, access: u32, sec: u64, mut key: u64, disp: u64) -> i32 = "RegCreateKeyExW"
-    fn reg_text(key: u64, @ptr name: [u16], r: u32, kind: u32, @ptr data: [u16], n: u32) -> i32 = "RegSetValueExW"
-    fn reg_number(key: u64, @ptr name: [u16], r: u32, kind: u32, mut data: u32, n: u32) -> i32 = "RegSetValueExW"
-    fn reg_read(root: u64, @ptr sub: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut buf: [u16], mut n: u32) -> i32 = "RegGetValueW"
-    fn reg_close(key: u64) -> i32 = "RegCloseKey"
-    fn reg_delete(root: u64, @ptr sub: [u16]) -> i32 = "RegDeleteTreeW"
     fn browse(mut b: BrowseInfo) -> u64 = "SHBrowseForFolderW"
     fn browse_path(item: u64, @ptr mut buf: [u16]) -> i32 = "SHGetPathFromIDListW"
     fn com_start(r: u64, mode: u32) -> i32 = "CoInitializeEx"
@@ -96,17 +88,17 @@ test "the app always gets a folder of its own" {
     assert install_folder("D:\\Tools\\pc cleanup\\") == "D:\\Tools\\pc cleanup"
 }
 
-fn own_path() -> str needs { Sys } {
+fn own_path() -> str needs { Win } {
     let buf: Vec<u16> = Vec.filled(4096, 0u16)
-    let n = Sys.own_path(0, mut buf, 4096u32)
+    let n = Win.own_path(0, mut buf, 4096u32)
     if n == 0u32 || n >= 4096u32 { return "" }
     from_wide(buf) ?? ""
 }
 
-fn installed_folder() -> str needs { Sys } {
+fn installed_folder() -> str needs { Win } {
     let buf: Vec<u16> = Vec.filled(4096, 0u16)
     let n = 8190u32
-    if Sys.reg_read(HKCU, wide(REG_KEY), wide("InstallLocation"), 2u32, 0, mut buf, mut n) != 0i32 { return "" }
+    if Win.reg_read(HKCU, wide(REG_KEY), wide("InstallLocation"), 2u32, 0, mut buf, mut n) != 0i32 { return "" }
     from_wide(buf) ?? ""
 }
 
@@ -162,7 +154,7 @@ fn copy_self(path: str) -> bool needs { Win, Sys } {
         let done = 0u32
         ok = Win.read_file(from, mut buf, 65536u32, mut got, 0) != 0i32
         if !ok || got == 0u32 { break }
-        ok = Sys.write(to, buf, got, mut done, 0) != 0i32 && done == got
+        ok = Win.write(to, buf, got, mut done, 0) != 0i32 && done == got
     }
     let _ = Win.close(from)
     let _ = Win.close(to)
@@ -236,19 +228,19 @@ test "a shortcut is deleted only when it points to the installed app" {
 }
 
 /// Lists the app under Settings > Apps, with its uninstaller.
-fn register_app(dir: str) -> bool needs { Sys } {
+fn register_app(dir: str) -> bool needs { Win } {
     let key: u64 = 0
-    if Sys.reg_create(HKCU, wide(REG_KEY), 0u32, 0, 0u32, 0xF003Fu32, 0, mut key, 0) != 0i32 { return false }
+    if Win.reg_create(HKCU, wide(REG_KEY), 0u32, 0, 0u32, 0xF003Fu32, 0, mut key, 0) != 0i32 { return false }
     let ok = true
     for (name, value) in [("DisplayName", APP.clone()), ("DisplayVersion", VERSION.clone()), ("DisplayIcon", "$dir\\$APP_EXE"), ("InstallLocation", dir.clone()), ("UninstallString", "\"$dir\\$UNINSTALL_EXE\" --uninstall")] {
         let w = wide(value)
-        ok = Sys.reg_text(key, wide(name), 0u32, 1u32, w, w.len().to_u32() * 2u32) == 0i32 && ok
+        ok = Win.reg_text(key, wide(name), 0u32, 1u32, w, w.len().to_u32() * 2u32) == 0i32 && ok
     }
     for (name, value) in [("NoModify", 1u32), ("NoRepair", 1u32), ("EstimatedSize", 2100u32)] {
         let v = value
-        ok = Sys.reg_number(key, wide(name), 0u32, 4u32, mut v, 4u32) == 0i32 && ok
+        ok = Win.reg_number(key, wide(name), 0u32, 4u32, mut v, 4u32) == 0i32 && ok
     }
-    let _ = Sys.reg_close(key)
+    let _ = Win.reg_close(key)
     ok
 }
 
@@ -288,7 +280,8 @@ fn uninstall(dir: str) -> str needs { Win, Sys, Com } {
     for path in [desktop_link(), start_link()] { drop_link(path, dir) }
     // Only an empty folder goes: anything else in it is not ours.
     let _ = Win.remove_dir(long(dir))
-    let _ = Sys.reg_delete(HKCU, wide(REG_KEY))
+    let _ = Win.reg_delete(HKCU, wide(REG_KEY))
+    let _ = Win.reg_delete(HKCU, wide(PREFS_KEY)) // the settings
     ""
 }
 
@@ -514,6 +507,25 @@ pub fn setup(args: [str]) -> u8 needs { Win, Sys, Com, ProcSym } {
         w.page = .Remove
         w.dir = args[1].clone()
         if !exists("${w.dir}\\$UNINSTALL_EXE") { return 3 }
+    } else if args.len() >= 2 && (args[0] == "--update" || args[0] == "--update-quietly") {
+        // Started by the app, which is closing now to let its file be replaced
+        let quiet = args[0] == "--update-quietly"
+        w.dir = args[1].clone()
+        if !exists("${w.dir}\\$APP_EXE") || !exists("${w.dir}\\$UNINSTALL_EXE") { return 3 }
+        w.update = true
+        w.desktop = is_our_link(desktop_link(), w.dir)
+        w.start_menu = is_our_link(start_link(), w.dir)
+        for i in 0..40 {
+            w.error = install(w)
+            if w.error.is_empty() { break }
+            Sys.sleep(250u32)
+        }
+        if w.error.is_empty() {
+            if !quiet { let _ = Win.shell_execute(0, wide("open"), wide("${w.dir}\\$APP_EXE"), wide("--updated"), 0, 1) }
+            return 0
+        }
+        if quiet { return 5 } // the app offers it again next time
+        w.page = .Options
     } else if me.lower().ends_with("\\uninstall.exe") {
         let dir = me[0..me.len() - UNINSTALL_EXE.len() - 1].clone()
         let copy = "${env_var("TEMP")}\\PC Cleanup Uninstall.exe"

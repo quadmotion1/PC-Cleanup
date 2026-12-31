@@ -34,6 +34,12 @@ pub struct Size { w: i32 = 0, h: i32 = 0 }
 @repr(C) @derive(Copy)
 pub struct GdipInput { version: u32 = 1, pad: u32 = 0, callback: u64 = 0, no_thread: i32 = 0, no_codecs: i32 = 0 }
 
+@repr(C) @derive(Copy)
+pub struct StartInfo { size: u32 = 104, pad: u32 = 0, r: [u64; 12] = [0u64; 12] }
+
+@repr(C) @derive(Copy)
+pub struct ProcInfo { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: u32 = 0 }
+
 pub extern service ProcSym {
     @c_symbol("cleanup_wndproc") fn entry() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
 }
@@ -118,6 +124,27 @@ pub extern service Win {
     fn system_time(mut t: u64) = "GetSystemTimeAsFileTime"
     fn ticks() -> u64 = "GetTickCount64"
     fn module(name: u64) -> u64 = "GetModuleHandleW"
+
+    fn write(h: u64, @ptr data: [u8], n: u32, mut done: u32, over: u64) -> i32 = "WriteFile"
+    fn own_path(module: u64, @ptr mut buf: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+    fn reg_create(root: u64, @ptr sub: [u16], r: u32, cls: u64, opt: u32, access: u32, sec: u64, mut key: u64, disp: u64) -> i32 = "RegCreateKeyExW"
+    fn reg_text(key: u64, @ptr name: [u16], r: u32, kind: u32, @ptr data: [u16], n: u32) -> i32 = "RegSetValueExW"
+    fn reg_number(key: u64, @ptr name: [u16], r: u32, kind: u32, mut data: u32, n: u32) -> i32 = "RegSetValueExW"
+    fn reg_read(root: u64, @ptr sub: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut buf: [u16], mut n: u32) -> i32 = "RegGetValueW"
+    fn reg_close(key: u64) -> i32 = "RegCloseKey"
+    fn reg_delete(root: u64, @ptr sub: [u16]) -> i32 = "RegDeleteTreeW"
+    fn reg_read_number(root: u64, @ptr sub: [u16], @ptr name: [u16], flags: u32, kind: u64, mut v: u32, mut n: u32) -> i32 = "RegGetValueW"
+    fn net_open(@ptr agent: [u16], kind: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "InternetOpenW"
+    fn net_open_url(net: u64, @ptr url: [u16], headers: u64, n: u32, flags: u32, context: u64) -> u64 = "InternetOpenUrlW"
+    fn net_info(page: u64, what: u32, mut v: u32, mut n: u32, index: u64) -> i32 = "HttpQueryInfoW"
+    fn net_read(page: u64, @ptr mut buf: [u8], n: u32, mut got: u32) -> i32 = "InternetReadFile"
+    fn net_close(h: u64) -> i32 = "InternetCloseHandle"
+    fn create_process(@ptr exe: [u16], @ptr mut line: [u16], pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, dir: u64, info: StartInfo, mut made: ProcInfo) -> i32 = "CreateProcessW"
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn exit_code(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn set_timer(h: u64, id: u64, ms: u32, f: u64) -> u64 = "SetTimer"
+    fn kill_timer(h: u64, id: u64) -> i32 = "KillTimer"
+    fn window_look(h: u64, what: u32, mut v: i32, n: u32) -> i32 = "DwmSetWindowAttribute"
 
     fn alloc(flags: u32, n: u64) -> u64 = "LocalAlloc"
     fn free(p: u64) -> u64 = "LocalFree"

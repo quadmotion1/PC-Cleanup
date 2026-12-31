@@ -5,7 +5,7 @@ namespace cleanup
 pub struct Drive { bit: u32, name: str, free: u64, total: u64, on: bool = true }
 
 @derive(Copy, Eq)
-pub enum Act { None, Scan, Drive, ByCategory, ByCleanup, Open, Tick, Reveal, SelectSafe, Clear, Remove, Erase, EmptyBin }
+pub enum Act { None, Scan, Drive, ByCategory, ByCleanup, Open, Tick, Reveal, SelectSafe, Clear, Remove, Erase, EmptyBin, ShowMain, ShowSettings, SetTheme, SetLarge, SetOld, AutoCheck, AutoInstall, CheckNow, UpdateNow, UpdateLater, Website }
 
 @derive(Copy)
 pub struct Hit { area: Box, act: Act, arg: u64 }
@@ -35,6 +35,18 @@ pub struct Ui {
     hover: Hit = Hit { area: Box { x: 0, y: 0, w: 0, h: 0 }, act: .None, arg: 0 }
     /// Moved by Tab; Space or Enter presses it.
     focus: Hit = Hit { area: Box { x: 0, y: 0, w: 0, h: 0 }, act: .None, arg: 0 }
+    prefs: Prefs = Prefs {}
+    look: Look = .Light
+    settings: bool = false
+    /// Updates (see update.blood): the state, its text, and the hidden copy doing the work
+    up: Up = .Idle
+    up_note: str = ""
+    up_child: u64 = 0
+    up_file: str = ""
+    up_asked: bool = false
+    up_now: bool = false
+    up_later: bool = false
+    release: Release = Release { version: "", sha256: "" }
     fonts: Vec<u64> = []
     dpi: i32 = 96
     dc: u64 = 0
@@ -116,19 +128,34 @@ fn button(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box, label: str, act: Act, a
     let hot = on && ui.hover.act == act && ui.hover.arg == arg
     let fill = if act is .Erase && on { if hot { 0xFFA61B1Bu32 } else { 0xFFC62828u32 } } else if dark { if !on { 0xFFB8B8BEu32 } else if hot { 0xFF3F3F46u32 } else { INK } } else if hot { 0xFFF4F4F5u32 } else { WHITE }
     c.panel(b, 7, fill, if dark { 0u32 } else { 0xFFD8D8DDu32 })
-    let _ = c.text(label, b, ui.fonts[F_BOLD], if dark { WHITE } else if on { INK } else { 0xFFA1A1AAu32 }, T_CENTER)
+    let _ = c.text(label, b, ui.fonts[F_BOLD], if act is .Erase && on { ALWAYS_WHITE } else if dark { WHITE } else if on { INK } else { 0xFFA1A1AAu32 }, T_CENTER)
     if on { hits.push(Hit { area: b, act, arg }) }
 }
 
 fn draw_toolbar(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box) -> i32 needs { Win } {
     let bh = c.px(34)
+    // Cleanup | Settings
+    let tabs = c.px(176)
+    let t = Box { x: b.x + b.w - tabs, y: b.y, w: tabs, h: bh }
+    c.panel(t, 8, 0xFFEDEDEF, LINE)
+    for i in 0..2 {
+        let half = Box { x: t.x + c.px(3) + i.to_i32() * (tabs / 2 - c.px(2)), y: t.y + c.px(3), w: tabs / 2 - c.px(4), h: t.h - c.px(6) }
+        let on = (i == 1) == ui.settings
+        if on { c.panel(half, 6, WHITE, LINE) }
+        let _ = c.text(if i == 0 { "Cleanup" } else { "Settings" }, half, ui.fonts[if on { F_BOLD } else { F_BODY }], if on { INK } else { GREY }, T_CENTER)
+        hits.push(Hit { area: half, act: if i == 0 { Act.ShowMain } else { Act.ShowSettings }, arg: 0 })
+    }
+    if ui.settings {
+        let _ = c.text("Settings", Box { x: b.x + c.px(2), y: b.y, w: c.px(300), h: bh }, ui.fonts[F_BIG_TEXT], INK, T_LEFT)
+        return b.y + bh + c.px(12)
+    }
     button(ui, c, mut hits, Box { x: b.x, y: b.y, w: c.px(120), h: bh }, if ui.busy { "Stop" } else { "Scan my PC" }, .Scan, 0, true, true)
     let x = b.x + c.px(132)
     let y = b.y
     for i in 0..ui.drives.len() {
         let d = ui.drives[i]
         let w = c.px(76)
-        if x + w > b.x + b.w {
+        if x + w > b.x + b.w - tabs - c.px(8) {
             x = b.x + c.px(132)
             y += bh + c.px(6)
         }
@@ -440,19 +467,25 @@ pub fn Ui.render(mut ui: Ui) needs { Win } {
     let g: u64 = 0
     let _ = Win.gdip_graphics(ui.dc, mut g)
     let _ = Win.gdip_smooth(g, 4)
-    let c = Canvas { dc: ui.dc, g, dpi: ui.dpi }
+    let c = Canvas { dc: ui.dc, g, dpi: ui.dpi, look: ui.look }
     let hits: Vec<Hit> = []
     // Square corners reach past the edge, so the page colour covers everything.
     c.panel(Box { x: -c.px(4), y: -c.px(4), w: ui.w + c.px(8), h: ui.h + c.px(8) }, 0, PAGE, 0)
     let pad = c.px(12)
     let w = ui.w - pad * 2
     let y = draw_toolbar(ui, c, mut hits, Box { x: pad, y: pad, w, h: 0 })
-    draw_stats(ui, c, Box { x: pad, y, w, h: c.px(78) })
-    y += c.px(90)
-    let side = std.num.min(c.px(370), w * 2 / 5)
-    let h = ui.h - y - pad
-    draw_map(ui, c, mut hits, Box { x: pad, y, w: w - side - pad, h })
-    let most = draw_list(ui, c, mut hits, Box { x: pad + w - side, y, w: side, h })
+    y += draw_update_bar(ui, c, mut hits, Box { x: pad, y, w, h: 0 })
+    let most = ui.scroll_max
+    if ui.settings {
+        draw_settings(ui, c, mut hits, Box { x: pad, y, w, h: ui.h - y - pad })
+    } else {
+        draw_stats(ui, c, Box { x: pad, y, w, h: c.px(78) })
+        y += c.px(90)
+        let side = std.num.min(c.px(370), w * 2 / 5)
+        let h = ui.h - y - pad
+        draw_map(ui, c, mut hits, Box { x: pad, y, w: w - side - pad, h })
+        most = draw_list(ui, c, mut hits, Box { x: pad + w - side, y, w: side, h })
+    }
     if !(ui.focus.act is .None) {
         for a in hits {
             if same_hit(a, ui.focus) {

@@ -9,6 +9,76 @@ pub const PAGE: u32 = 0xFFF4F4F5
 pub const GREEN: u32 = 0xFF2F9E62
 pub const AMBER: u32 = 0xFFC2782B
 
+/// White in every theme: text on red, the knob of a switch.
+pub const ALWAYS_WHITE: u32 = 0xFFFFFFFE
+
+@derive(Copy, Eq)
+pub enum Look { Light, Dark, Midnight }
+
+/// Greys of the light look and what they become in the dark one: cards sit above the page, and
+/// text turns light.
+const GREYS: [(i32, i32); 11] = [(0x18, 0xF2), (0x3F, 0xD4), (0x52, 0xC8), (0x71, 0xA6), (0xA1, 0x74), (0xC4, 0x5C), (0xD8, 0x48), (0xE4, 0x38), (0xED, 0x2C), (0xF4, 0x15), (0xFF, 0x20)]
+
+fn dark_grey(v: i32) -> i32 {
+    let (last, out) = GREYS[0]
+    if v <= last { return out }
+    for (at, to) in GREYS {
+        if v <= at { return out + (to - out) * (v - last) / std.num.max(at - last, 1) }
+        last = at
+        out = to
+    }
+    out
+}
+
+/// Everything is drawn with the light colours; this turns one into its match in another look.
+pub fn Look.tone(l: Look, color: u32) -> u32 {
+    if color == ALWAYS_WHITE { return WHITE }
+    if l is .Light || color == 0u32 { return color }
+    let r = ((color >> 16u32) & 0xFFu32).to_i32()
+    let g = ((color >> 8u32) & 0xFFu32).to_i32()
+    let b = (color & 0xFFu32).to_i32()
+    let low = std.num.min(r, std.num.min(g, b))
+    let high = std.num.max(r, std.num.max(g, b))
+    if high - low < 12 {
+        let v = dark_grey(high)
+        let (x, y, z) = (v, v, v)
+        if l is .Midnight { // a blue tint, strongest in the darkest greys
+            let t = 255 - v
+            x = v - v * t / 900
+            y = v - v * t / 2600
+            z = std.num.min(v + v * t / 420, 255)
+        }
+        return rgb(x, y, z)
+    }
+    // Strong reds stay as they are, pastels become deep tints, and other colours get a little lighter.
+    if r > 0x90 && high - low > 0x70 && g < 0x40 { return color }
+    if low >= 0xC0 { return rgb(0x28 + (r - low) * 11 / 10, 0x28 + (g - low) * 11 / 10, 0x28 + (b - low) * 11 / 10) }
+    if low >= 0x90 { return rgb(0x44 + (r - low) * 9 / 10, 0x44 + (g - low) * 9 / 10, 0x44 + (b - low) * 9 / 10) }
+    if low >= 0x7C && high < 0xE8 { return rgb(r * 6 / 10, g * 6 / 10, b * 6 / 10) }
+    rgb(std.num.min(r + 0x24, 255), std.num.min(g + 0x24, 255), std.num.min(b + 0x24, 255))
+}
+
+fn rgb(r: i32, g: i32, b: i32) -> u32 { 0xFF00_0000u32 | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32() }
+
+fn brightness(c: u32) -> i32 { (((c >> 16u32) & 0xFFu32).to_i32() * 3 + ((c >> 8u32) & 0xFFu32).to_i32() * 6 + (c & 0xFFu32).to_i32()) / 10 }
+
+fn contrast(a: u32, b: u32) -> i32 {
+    let x = brightness(a)
+    let y = brightness(b)
+    std.num.max(x, y) - std.num.min(x, y)
+}
+
+test "text stays readable in every look" {
+    for l in [Look.Light, Look.Dark, Look.Midnight] {
+        for back in [WHITE, PAGE, 0xFFF8F8F9u32, 0xFFFDE8DCu32, 0xFFE0DFFCu32, 0xFFD9F0F3u32, 0xFFFBDCE8u32, 0xFFDBE7FBu32, 0xFFEDEEF0u32, 0xFFE3F5EAu32] {
+            for text in [INK, 0xFF52525Bu32] { assert contrast(l.tone(back), l.tone(text)) > 100 }
+            assert contrast(l.tone(back), l.tone(GREY)) > 70
+        }
+        assert l.tone(WHITE) != l.tone(PAGE) && l.tone(ALWAYS_WHITE) == WHITE
+    }
+    assert Look.Light.tone(0xFFE0DFFC) == 0xFFE0DFFC
+}
+
 pub const F_SMALL: u64 = 0
 pub const F_BODY: u64 = 1
 pub const F_BOLD: u64 = 2
@@ -17,6 +87,7 @@ pub const F_MONO: u64 = 4
 pub const F_MONO_BOLD: u64 = 5
 pub const F_BIG: u64 = 6
 pub const F_MONO_SMALL: u64 = 7
+pub const F_BIG_TEXT: u64 = 8
 
 // DrawText: one line, middle, no &-prefixes, "..." at the end
 pub const T_LEFT: u32 = 0x8824
@@ -31,7 +102,7 @@ pub fn Box.inset(b: Box, d: i32) -> Box { Box { x: b.x + d, y: b.y + d, w: b.w -
 pub fn Box.has(b: Box, x: i32, y: i32) -> bool { x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h }
 
 @derive(Copy)
-pub struct Canvas { dc: u64, g: u64, dpi: i32 }
+pub struct Canvas { dc: u64, g: u64, dpi: i32, look: Look = .Light }
 
 pub fn Canvas.px(c: Canvas, v: i32) -> i32 { v * c.dpi / 96 }
 
@@ -56,12 +127,12 @@ pub fn Canvas.panel(c: Canvas, b: Box, radius: i32, fill: u32, border: u32) need
     if b.w < 2 || b.h < 2 { return }
     let p = rounded(b, c.px(radius))
     let brush: u64 = 0
-    let _ = Win.gdip_brush(fill, mut brush)
+    let _ = Win.gdip_brush(c.look.tone(fill), mut brush)
     let _ = Win.gdip_fill_path(c.g, brush, p)
     let _ = Win.gdip_delete_brush(brush)
     if border != 0u32 {
         let pen: u64 = 0
-        let _ = Win.gdip_pen(border, 1.0, 2, mut pen)
+        let _ = Win.gdip_pen(c.look.tone(border), 1.0, 2, mut pen)
         let _ = Win.gdip_draw_path(c.g, pen, p)
         let _ = Win.gdip_delete_pen(pen)
     }
@@ -74,7 +145,7 @@ pub fn Canvas.stripes(c: Canvas, b: Box, radius: i32, color: u32) needs { Win } 
     let p = rounded(b, c.px(radius))
     let _ = Win.gdip_clip(c.g, p, 0)
     let pen: u64 = 0
-    let _ = Win.gdip_pen(color, 1.0, 2, mut pen)
+    let _ = Win.gdip_pen(c.look.tone(color), 1.0, 2, mut pen)
     let step = c.px(8)
     let at = 0
     while at < b.w + b.h {
@@ -89,7 +160,7 @@ pub fn Canvas.stripes(c: Canvas, b: Box, radius: i32, color: u32) needs { Win } 
 
 pub fn Canvas.line(c: Canvas, x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32) needs { Win } {
     let pen: u64 = 0
-    let _ = Win.gdip_pen(color, c.px(width).to_f32(), 2, mut pen)
+    let _ = Win.gdip_pen(c.look.tone(color), c.px(width).to_f32(), 2, mut pen)
     let _ = Win.gdip_line(c.g, pen, x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32())
     let _ = Win.gdip_delete_pen(pen)
 }
@@ -99,8 +170,9 @@ pub fn Canvas.text(c: Canvas, s: str, b: Box, font: u64, color: u32, flags: u32)
     if b.w < 4 || s.is_empty() { return 0 }
     let _ = Win.gdip_flush(c.g, 1)
     let _ = Win.select(c.dc, font)
+    let ink = c.look.tone(color)
     // GDI wants 0x00BBGGRR
-    let _ = Win.text_color(c.dc, ((color & 0xFFu32) << 16u32) | (color & 0xFF00u32) | ((color >> 16u32) & 0xFFu32))
+    let _ = Win.text_color(c.dc, ((ink & 0xFFu32) << 16u32) | (ink & 0xFF00u32) | ((ink >> 16u32) & 0xFFu32))
     let w = wide(s)
     let r = Rect { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h }
     let _ = Win.draw_text(c.dc, w, -1, mut r, flags)

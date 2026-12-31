@@ -62,7 +62,7 @@ FILETYPE 1
         & "$llvm\llvm-rc.exe" /FO "$tmp\r.res" "$tmp\r.rc";  if ($LASTEXITCODE) { throw 'llvm-rc failed' }
         & $env:BLOOD_CC -fuse-ld=lld -fms-runtime-lib=static --target=x86_64-pc-windows-msvc -o $out "@$tmp\objects.rsp" "$tmp\r.res" `
             '-Wl,/NODEFAULTLIB:msvcrt.lib' '-Wl,/SUBSYSTEM:WINDOWS' '-Wl,/ENTRY:mainCRTStartup' '-Wl,/STACK:8388608' '-Wl,/OPT:REF' '-Wl,/OPT:SAFEICF' '-Wl,/DEBUG:NONE' '-Wl,/MANIFEST:NO' '-Wl,/Brepro' `
-            -lkernel32 -lsynchronization -lbcrypt -lws2_32 -llegacy_stdio_definitions -luser32 -lgdi32 -lgdiplus -lshell32 -lole32 -ladvapi32
+            -lkernel32 -lsynchronization -lbcrypt -lws2_32 -llegacy_stdio_definitions -luser32 -lgdi32 -lgdiplus -lshell32 -lole32 -ladvapi32 -lwininet -ldwmapi
         if ($LASTEXITCODE) { throw "Could not write $out. If it is open, close it first." }
         Write-Output "Built $PSScriptRoot\$out"
     }

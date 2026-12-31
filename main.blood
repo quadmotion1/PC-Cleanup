@@ -57,6 +57,10 @@ pub fn wndproc(h: u64, m: u32, w: u64, l: i64) -> i64 {
                 let _ = Win.post(h, WM_APP_REDRAW, 0, 0)
                 0
             },
+            0x001Au32 => { // WM_SETTINGCHANGE: Windows may have switched between light and dark
+                let _ = Win.post(h, WM_APP_REDRAW, 0, 0)
+                0
+            },
             0x0010u32 => { // WM_CLOSE
                 let _ = Win.post(h, WM_APP_CLOSE, 0, 0)
                 0
@@ -75,10 +79,18 @@ fn step_focus(mut ui: Ui, back: bool) {
     ui.focus = ui.hits[if back { (at + n - 1) % n } else { (at + 1) % n }]
 }
 
+/// Picks the colours for the chosen theme, for the title bar too.
+fn apply_theme(mut ui: Ui) needs { Win } {
+    ui.look = look_for(ui.prefs.theme)
+    let dark = if ui.look is .Light { 0i32 } else { 1i32 }
+    let _ = Win.window_look(ui.window, 20u32, mut dark, 4u32) // DWMWA_USE_IMMERSIVE_DARK_MODE
+}
+
 /// Applies mouse and keyboard input to the view. Returns the action for the loop to run, with
 /// its argument in `ui.focus` or `ui.hover`.
 fn input(mut ui: Ui, m: Msg) -> Act needs { Win } {
     if m.message == WM_APP_REDRAW {
+        apply_theme(mut ui)
         ui.render()
         return .None
     }
@@ -136,8 +148,23 @@ fn input(mut ui: Ui, m: Msg) -> Act needs { Win } {
             let path = ui.rows[i].path.clone()
             let _ = Win.shell_execute(ui.window, wide("open"), wide("explorer.exe"), wide("/select,\"$path\""), 0, 1)
         },
+        .ShowMain => { ui.settings = false },
+        .ShowSettings => { ui.settings = true },
+        .SetTheme => {
+            ui.prefs.theme = THEMES[i]
+            apply_theme(mut ui)
+        },
+        .SetLarge => { ui.prefs.large_mb = LARGE_MB[i] },
+        .SetOld => { ui.prefs.old_days = OLD_DAYS[i] },
+        .AutoCheck => { ui.prefs.check_updates = !ui.prefs.check_updates },
+        .AutoInstall => { ui.prefs.install_updates = !ui.prefs.install_updates },
+        .CheckNow => check_updates(mut ui, true),
+        .UpdateNow => if ui.up is .Ready { install_update(mut ui, true) } else { download_update(mut ui, true) },
+        .UpdateLater => { ui.up_later = true },
+        .Website => { let _ = Win.shell_execute(ui.window, wide("open"), wide(REPO_PAGE), wide(""), 0, 1) },
         .Scan | .Remove | .Erase | .EmptyBin => return pressed.act,
     }
+    if pressed.act is .SetTheme | .SetLarge | .SetOld | .AutoCheck | .AutoInstall { save_prefs(ui.prefs) }
     ui.render()
     .None
 }
@@ -171,7 +198,7 @@ fn open_window(mut ui: Ui) -> bool needs { Win, ProcSym } {
     let proc = std.ffi.CFn.raw(ProcSym.entry())
     let _ = Win.register(WndClass { proc, instance: inst, icon: Win.load_icon(inst, 1), cursor: Win.load_cursor(0, 32512), background: 0, name: cls })
     ui.dpi = Win.dpi().to_i32()
-    for (size, weight, face) in [(12i32, 400i32, "Segoe UI"), (13, 400, "Segoe UI"), (13, 400, "Segoe UI Semibold"), (15, 400, "Segoe UI Semibold"), (14, 400, "Consolas"), (14, 700, "Consolas"), (25, 700, "Consolas"), (12, 400, "Consolas")] {
+    for (size, weight, face) in [(12i32, 400i32, "Segoe UI"), (13, 400, "Segoe UI"), (13, 400, "Segoe UI Semibold"), (15, 400, "Segoe UI Semibold"), (14, 400, "Consolas"), (14, 700, "Consolas"), (25, 700, "Consolas"), (12, 400, "Consolas"), (20, 400, "Segoe UI Semibold")] {
         ui.fonts.push(make_font(ui.dpi, size, weight, face))
     }
     read_drives(mut ui)
@@ -182,6 +209,8 @@ fn open_window(mut ui: Ui) -> bool needs { Win, ProcSym } {
     // WS_OVERLAPPEDWINDOW
     ui.window = Win.create(0u32, wide("PcCleanupWindow"), wide(TITLE), 0x00CF_0000u32, any, any, w, h, 0, 0, inst, 0)
     if ui.window == 0 { return false }
+    ui.prefs = load_prefs()
+    apply_theme(mut ui)
     ui.render()
     let _ = Win.show(ui.window, 1)
     let _ = Win.update(ui.window)
@@ -190,6 +219,7 @@ fn open_window(mut ui: Ui) -> bool needs { Win, ProcSym } {
 
 /// Starts a job: only Stop works until `end_job`.
 fn begin_job(mut ui: Ui) {
+    ui.up_now = false // a finished download then waits for a click, so it can't close the app and lose the results
     ui.cancel = false
     ui.busy = true
 }
@@ -325,6 +355,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         if false { let _ = wndproc(0, 0u32, 0, 0) }
         let args = std.os.args()
         if is_setup() { return setup(args) }
+        if args.len() >= 1 && (args[0] == "--check-updates" || args[0] == "--download-update") { return run_network_job(args) }
         if args.len() >= 2 && args[0] == "--report" {
             return try {
                 if args.len() > 3 && args[2] == "--drives" {
@@ -341,9 +372,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         let only = if args.len() >= 2 && args[0] == "--folder" { args[1].clone() } else { "" }
         let ui = Ui {}
         if !open_window(mut ui) { return 2 }
+        if args.len() >= 1 && args[0] == "--updated" { ui.say("PC Cleanup was updated to version $VERSION.") }
+        let _ = Win.delete_file(long(update_file())) // left by an earlier update
+        if ui.prefs.check_updates { check_updates(mut ui, false) }
         let m = Msg {}
         while !ui.quit && Win.get_message(mut m, 0, 0u32, 0u32) > 0i32 {
             if m.message == WM_APP_CLOSE { break }
+            if m.message == 0x0113u32 && m.hwnd == ui.window { // WM_TIMER
+                poll_update(mut ui)
+                continue
+            }
             match input(mut ui, m) {
                 .Scan => do_scan(mut ui, only),
                 .Remove => {
@@ -363,6 +401,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
             }
         }
         let _ = Win.destroy(ui.window)
+        if ui.up is .Ready && ui.prefs.install_updates { install_update(mut ui, false) }
         0
     }
 }

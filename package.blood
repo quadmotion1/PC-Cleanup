@@ -24,13 +24,16 @@ Package {
             "FindResourceW", "LoadResource", "LockResource", "SizeofResource", "LoadImageW", "DrawIconEx"
             "RegCreateKeyExW", "RegSetValueExW", "RegGetValueW", "RegCloseKey", "RegDeleteTreeW"
             "SHBrowseForFolderW", "SHGetPathFromIDListW", "CoInitializeEx", "CoCreateInstance", "@indirect"
+            // Updates and themes
+            "InternetOpenW", "InternetOpenUrlW", "InternetReadFile", "InternetCloseHandle", "HttpQueryInfoW"
+            "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "SetTimer", "KillTimer", "DwmSetWindowAttribute"
             // Memory
             "LocalAlloc", "LocalFree", "RtlMoveMemory", "RtlCompareMemory", "lstrlenW", "CoTaskMemFree"
             // Recycle Bin and Explorer (shell32)
             "SHFileOperationW", "SHEmptyRecycleBinW", "SHGetKnownFolderPath", "ShellExecuteW"
         ]
         windows: Link {
-            libs: ["user32", "gdi32", "gdiplus", "kernel32", "shell32", "ole32", "advapi32"]
+            libs: ["user32", "gdi32", "gdiplus", "kernel32", "shell32", "ole32", "advapi32", "wininet", "dwmapi"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

@@ -10,6 +10,7 @@
 - [x] Product name and version set in both programs, the same in each build
 - [x] Setup comes with an uninstaller, and the README explains uninstalling
 - [x] Asks before it deletes anything
+- [x] The update check can be turned off, and the README says what it sends
 - [x] Privacy statement and "Code signing policy" section in the README
 
 ## To do before applying
@@ -28,6 +29,7 @@
 - [ ] Add signing to the workflow. It takes two rounds, because Setup contains the app: sign
       `PC Cleanup.exe`, build Setup around the signed copy, then sign Setup
 - [ ] Approve every release by hand in SignPath
+- [ ] Publish a release only after its Setup is signed: the updater offers whatever is published
 
 Windows will show **SignPath Foundation** as the publisher. SignPath can refuse a project, or withdraw a
 certificate if the conditions are broken.

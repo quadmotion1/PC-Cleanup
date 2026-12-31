@@ -6,8 +6,6 @@ pub const MB: u64 = 1_048_576
 pub const DAY: u64 = 864_000_000_000 // in FILETIME ticks (100 ns)
 pub const MIN_CACHE: u64 = 52_428_800 // 50 MB
 pub const MIN_FILE: u64 = 52_428_800 // 50 MB: duplicates and old downloads
-pub const MIN_LARGE: u64 = 1_073_741_824 // 1 GB
-pub const OLD_DOWNLOAD_DAYS: u64 = 30
 
 @derive(Copy, Eq)
 pub enum Kind { Cache, DevCache, Duplicate, Download, Large }
@@ -595,9 +593,9 @@ pub fn run_scan(only: str, drives: u32, mut ui: Ui) -> Scan needs { Win } {
         if used.contains(i) { continue }
         let f = s.files[i].clone()
         let days = age_days(s.now, f.written)
-        if f.download && days >= OLD_DOWNLOAD_DAYS {
+        if f.download && days >= ui.prefs.old_days.to_u64() {
             s.rows.push(Row { kind: .Download, title: base_name(f.path), node: f.node, path: f.path.clone(), size: f.size, why: "In Downloads, unchanged for $days days", written: f.written })
-        } else if f.size >= MIN_LARGE {
+        } else if f.size >= ui.prefs.large_mb.to_u64() * MB {
             s.rows.push(Row { kind: .Large, title: base_name(f.path), node: f.node, path: f.path.clone(), size: f.size, why: "Last changed $days days ago. Only remove it if you know what it is", written: f.written })
         }
     }

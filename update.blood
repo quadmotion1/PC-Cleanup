@@ -1,0 +1,286 @@
+/// Finding, checking and installing new versions from the project's GitHub releases.
+///
+/// The network is used by a second, hidden copy of this program, so a slow connection never
+/// freezes the window. It can fetch only the two addresses below. Before the downloaded Setup
+/// runs, its SHA-256 must match the one GitHub lists for that release.
+namespace cleanup
+
+const REPO_PAGE: str = "https://github.com/quadmotion1/PC-Cleanup"
+const LATEST_URL: str = "https://api.github.com/repos/quadmotion1/PC-Cleanup/releases/latest"
+const SETUP_NAME: str = "PC-Cleanup-Setup.exe"
+const UPDATE_TIMER: u64 = 7
+
+@derive(Copy, Eq)
+pub enum Up { Idle, Checking, Available, Downloading, Ready, Failed }
+
+pub struct Release { version: str, sha256: str }
+
+@derive(std.Json)
+struct Asset { name: str, digest: Option<str> }
+
+@derive(std.Json)
+struct Reply { tag_name: str, assets: Vec<Asset> }
+
+/// The three numbers of "1.2.3" or "v1.2.3".
+fn version_parts(v: str) -> Option<[u64; 3]> {
+    let out = [0u64; 3]
+    let part: u64 = 0
+    let digits: u64 = 0
+    for i in (if v.starts_with("v") { 1u64 } else { 0u64 })..v.len() {
+        let b = v.byte(i)
+        if b == '.' {
+            part += 1
+            if digits == 0 || part > 2 { return .None }
+            digits = 0
+        } else if b >= '0' && b <= '9' && digits < 6 {
+            out[part] = out[part] * 10 + (b - '0').to_u64()
+            digits += 1
+        } else {
+            return .None
+        }
+    }
+    if part == 2 && digits > 0 { .Some(out) } else { .None }
+}
+
+/// True if version `a` is newer than `b`.
+fn is_newer(a: str, b: str) -> bool {
+    let x = version_parts(a) ?? [0u64; 3]
+    let y = version_parts(b) ?? [0u64; 3]
+    for i in 0..3 { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+/// Reads GitHub's answer. `.None` unless the release has a proper version and a Setup whose
+/// SHA-256 is given.
+fn read_release(body: [u8]) -> Option<Release> {
+    let r = std.json.decode_bytes<Reply>(body) catch { std.json.Bad { .. } => return .None }
+    let p = version_parts(r.tag_name) ?? return .None
+    for a in r.assets {
+        if a.name != SETUP_NAME { continue }
+        let d = a.digest.clone() ?? ""
+        if !d.starts_with("sha256:") { return .None }
+        let sha = d[7..d.len()].lower()
+        if sha.len() != 64 || !std.enc.is_lower_hex(sha) { return .None }
+        return .Some(Release { version: "${p[0]}.${p[1]}.${p[2]}", sha256: sha })
+    }
+    .None
+}
+
+test "versions compare by number, not by text" {
+    assert is_newer("v1.0.1", "1.0.0") && is_newer("1.10.0", "1.9.9") && is_newer("2.0.0", "1.99.99")
+    assert !is_newer("1.0.0", "1.0.0") && !is_newer("0.9.9", "1.0.0")
+    for bad in ["", "v", "1", "1.2", "1.2.3.4", "1..2", "1.2.x", "1.2.3-beta", "../1.2.3"] { assert version_parts(bad) is .None }
+}
+
+test "only a release with a fingerprinted Setup is offered" {
+    let sha = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef"
+    let good = "{\"id\":5,\"tag_name\":\"v1.2.3\",\"author\":{\"x\":[1,null]},\"assets\":[{\"name\":\"SHA256SUMS.txt\",\"digest\":null},{\"name\":\"PC-Cleanup-Setup.exe\",\"size\":9,\"digest\":\"sha256:$sha\"}]}"
+    let r = read_release(std.bytes.of_str(good))
+    assert r is .Some(_)
+    if r is .Some(x) { assert x.version == "1.2.3" && x.sha256 == sha.lower() }
+    for bad in [good.replace("sha256:", "md5:"), good.replace("0123", "012"), good.replace("PC-Cleanup-Setup.exe", "other.exe"), good.replace("v1.2.3", "nightly"), "{}", "not json", ""] { assert read_release(std.bytes.of_str(bad)) is .None }
+}
+
+fn update_file() -> str needs { Win } { "${env_var("TEMP")}\\PC Cleanup Update.exe" }
+
+/// Fetches `url` into `file`. Returns 0, 4 when GitHub has no such page, or 5 for any problem.
+fn fetch(url: str, file: str, most: u64) -> u8 needs { Win } {
+    let net = Win.net_open(wide("PC-Cleanup/$VERSION"), 0u32, 0, 0, 0u32)
+    if net == 0 { return 5 }
+    // RELOAD | NO_CACHE_WRITE | NO_COOKIES | NO_UI, and SECURE: Windows checks the certificate and
+    // refuses to be sent on to an address without one
+    let page = Win.net_open_url(net, wide(url), 0, 0u32, 0x8408_0200u32 | (if url.starts_with("https:") { 0x0080_0000u32 } else { 0u32 }), 0)
+    if page == 0 {
+        let _ = Win.net_close(net)
+        return 5
+    }
+    let status = 0u32
+    let n = 4u32
+    let _ = Win.net_info(page, 0x2000_0013u32, mut status, mut n, 0)
+    let result: u8 = if status == 404u32 { 4 } else { 5 }
+    if status == 200u32 {
+        let out = Win.create_file(long(file), 0x4000_0000u32, 0u32, 0, 2u32, 0x80u32, 0)
+        if out != NO_HANDLE {
+            let buf: Vec<u8> = Vec.filled(65536, 0u8)
+            let total: u64 = 0
+            while true {
+                let got = 0u32
+                if Win.net_read(page, mut buf, 65536u32, mut got) == 0i32 { break }
+                if got == 0u32 {
+                    result = 0
+                    break
+                }
+                total += got.to_u64()
+                let done = 0u32
+                if total > most || Win.write(out, buf, got, mut done, 0) == 0i32 || done != got { break }
+            }
+            let _ = Win.close(out)
+            if result != 0u8 { let _ = Win.delete_file(long(file)) }
+        }
+    }
+    let _ = Win.net_close(page)
+    let _ = Win.net_close(net)
+    result
+}
+
+/// The hidden copy's work: `--check-updates FILE` or `--download-update VERSION FILE`.
+pub fn run_network_job(args: [str]) -> u8 needs { Win } {
+    if args.len() == 2 && args[0] == "--check-updates" { return fetch(LATEST_URL, args[1], 4 * MB) }
+    if args.len() == 3 && args[0] == "--download-update" && version_parts(args[1]) is .Some(_) {
+        return fetch("$REPO_PAGE/releases/download/v${args[1]}/$SETUP_NAME", args[2], 100 * MB)
+    }
+    5
+}
+
+/// Starts a program without a console. Returns its handle, or 0.
+fn start(exe: str, args: str) -> u64 needs { Win } {
+    let line = wide("\"$exe\" $args")
+    let info = StartInfo {}
+    let made = ProcInfo {}
+    if Win.create_process(wide(exe), mut line, 0, 0, 0, 0x0800_0000u32, 0, 0, info, mut made) == 0i32 { return 0 }
+    let _ = Win.close(made.thread)
+    made.process
+}
+
+fn read_all(path: str, most: u64) -> Option<Vec<u8>> needs { Win } {
+    let h = Win.create_file(long(path), 0x8000_0000u32, 1u32, 0, 3u32, 0u32, 0)
+    if h == NO_HANDLE { return .None }
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let ok = false
+    while out.len() <= most {
+        let got = 0u32
+        if Win.read_file(h, mut buf, 65536u32, mut got, 0) == 0i32 { break }
+        if got == 0u32 {
+            ok = true
+            break
+        }
+        out.push_bytes(buf[0..got.to_u64()])
+    }
+    let _ = Win.close(h)
+    if ok { .Some(out) } else { .None }
+}
+
+/// The folder of this copy if Setup installed it, else "".
+fn install_dir() -> str needs { Win } {
+    let me = own_path()
+    let dir = me[0..std.num.max(me.len(), APP_EXE.len() + 1) - APP_EXE.len() - 1].clone()
+    if me.lower().ends_with("\\pc cleanup.exe") && exists("$dir\\$UNINSTALL_EXE") { dir } else { "" }
+}
+
+pub fn installed_here() -> bool needs { Win } { !install_dir().is_empty() }
+
+/// Asks GitHub for the latest release. `asked` is true when the user pressed Check now.
+pub fn check_updates(mut ui: Ui, asked: bool) needs { Win } {
+    if ui.up is .Checking | .Downloading { return }
+    ui.up_asked = asked
+    ui.up_later = false
+    ui.up_file = "${env_var("TEMP")}\\pc-cleanup-check-${Win.ticks()}.json"
+    ui.up_child = start(own_path(), "--check-updates \"${ui.up_file}\"")
+    ui.up = if ui.up_child == 0 { .Failed } else { .Checking }
+    ui.up_note = if ui.up_child == 0 { "Could not check for updates." } else { "Checking..." }
+    let _ = Win.set_timer(ui.window, UPDATE_TIMER, 250u32, 0)
+}
+
+/// Downloads the new Setup; `now` installs it as soon as it is there.
+pub fn download_update(mut ui: Ui, now: bool) needs { Win } {
+    ui.up_now = now
+    ui.up_later = false
+    ui.up_file = update_file()
+    ui.up_child = start(own_path(), "--download-update ${ui.release.version} \"${ui.up_file}\"")
+    ui.up = if ui.up_child == 0 { .Failed } else { .Downloading }
+    ui.up_note = if ui.up_child == 0 { "Could not start the download." } else { "Downloading ${ui.release.version}..." }
+    let _ = Win.set_timer(ui.window, UPDATE_TIMER, 250u32, 0)
+}
+
+/// Called by the timer: looks whether the hidden copy is done.
+pub fn poll_update(mut ui: Ui) needs { Win } {
+    if ui.up_child == 0 {
+        let _ = Win.kill_timer(ui.window, UPDATE_TIMER)
+        return
+    }
+    if Win.wait(ui.up_child, 0u32) != 0u32 { return }
+    let code = 5u32
+    let _ = Win.exit_code(ui.up_child, mut code)
+    let _ = Win.close(ui.up_child)
+    ui.up_child = 0
+    let _ = Win.kill_timer(ui.window, UPDATE_TIMER)
+    if ui.up is .Downloading {
+        if code == 0u32 && update_is_genuine(ui) {
+            ui.up = .Ready
+            ui.up_note = "${ui.release.version} is ready to install."
+            if ui.up_now { install_update(mut ui, true) }
+        } else {
+            let _ = Win.delete_file(long(update_file()))
+            ui.up = .Failed
+            ui.up_note = if code == 0u32 { "The download was damaged, so it was thrown away." } else { "The download did not work. Check your connection." }
+        }
+        ui.render()
+        return
+    }
+    let found: Option<Release> = if code == 0u32 { match read_all(ui.up_file, 4 * MB) {
+        .Some(body) => read_release(body),
+        .None => .None,
+    } } else { .None }
+    let _ = Win.delete_file(long(ui.up_file))
+    ui.up = .Idle
+    if found is .Some(r) {
+        if is_newer(r.version, VERSION) {
+            ui.release = r.clone()
+            ui.up = .Available
+            ui.up_note = "Version ${r.version} is available."
+            if ui.prefs.install_updates && installed_here() && !ui.up_asked { download_update(mut ui, false) }
+        } else {
+            ui.up_note = "You have the latest version."
+        }
+    } else if code == 4u32 {
+        ui.up_note = "No version has been released yet."
+    } else {
+        ui.up_note = if code == 0u32 { "The latest release has no installer to use." } else { "Could not reach GitHub. Check your connection." }
+    }
+    ui.render()
+}
+
+/// True if the downloaded Setup is exactly the file GitHub lists for the release.
+fn update_is_genuine(ui: Ui) -> bool needs { Win } {
+    match read_all(update_file(), 100 * MB) {
+        .Some(data) => std.enc.hex_32(std.crypto.sha256(data)) == ui.release.sha256,
+        .None => false,
+    }
+}
+
+/// Hands over to the new Setup, which waits for this app to close. With `reopen` it then
+/// starts the new version.
+pub fn install_update(mut ui: Ui, reopen: bool) needs { Win } {
+    let dir = install_dir()
+    // A copy that Setup did not install gets the normal wizard.
+    let args = if dir.is_empty() { "" } else { "${if reopen { "--update" } else { "--update-quietly" }} \"$dir\"" }
+    let h = if update_is_genuine(ui) { start(update_file(), args) } else { 0u64 }
+    if h == 0 {
+        ui.up = .Failed
+        ui.up_note = "Windows did not let the update start. You can download it from GitHub."
+        return
+    }
+    let _ = Win.close(h)
+    ui.up = .Idle
+    ui.quit = true
+}
+
+/// The bar that offers a new version. Returns its height.
+pub fn draw_update_bar(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box) -> i32 needs { Win } {
+    if ui.up_later || !(ui.up is .Available | .Downloading | .Ready | .Failed) || (ui.up is .Failed && ui.release.version.is_empty()) { return 0 }
+    let bar = Box { h: c.px(50), ..b }
+    c.panel(bar, 10, 0xFFE3F5EA, 0xFF7CC39D)
+    let text = match ui.up {
+        .Available => "Version ${ui.release.version} is available. You have $VERSION.",
+        .Ready => if ui.prefs.install_updates { "Version ${ui.release.version} is ready. It installs when you close PC Cleanup." } else { "Version ${ui.release.version} is downloaded and ready to install." },
+        _ => ui.up_note.clone(),
+    }
+    let _ = c.text(text, Box { x: b.x + c.px(16), y: b.y, w: b.w - c.px(250), h: c.px(50) }, ui.fonts[F_BOLD], INK, T_LEFT)
+    let x = b.x + b.w - c.px(222)
+    if !(ui.up is .Downloading) {
+        button(ui, c, mut hits, Box { x, y: b.y + c.px(8), w: c.px(128), h: c.px(34) }, if ui.up is .Failed { "Try again" } else { "Update now" }, .UpdateNow, 0, true, !ui.busy)
+        button(ui, c, mut hits, Box { x: x + c.px(136), y: b.y + c.px(8), w: c.px(78), h: c.px(34) }, "Later", .UpdateLater, 0, false, true)
+    }
+    c.px(62)
+}

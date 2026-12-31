@@ -1,0 +1,143 @@
+/// The user's settings, kept in the registry for this user, and the Settings tab.
+namespace cleanup
+
+const PREFS_KEY: str = "Software\\PC Cleanup"
+
+@derive(Copy, Eq)
+pub enum Theme { System, Light, Dark, Midnight }
+
+const THEMES: [Theme; 4] = [.System, .Light, .Dark, .Midnight]
+const LARGE_MB: [u32; 3] = [500, 1024, 5120]
+const OLD_DAYS: [u32; 3] = [30, 90, 180]
+
+@derive(Copy, Eq)
+pub struct Prefs {
+    theme: Theme = .System
+    /// Ask GitHub for a newer version when the app starts.
+    check_updates: bool = true
+    /// Download it too, and install it when the app closes.
+    install_updates: bool = false
+    /// Files from this size on are listed as large.
+    large_mb: u32 = 1024
+    /// Downloads unchanged for this long are listed as old.
+    old_days: u32 = 30
+}
+
+fn read_number(key: str, name: str, normal: u32) -> u32 needs { Win } {
+    let v = 0u32
+    let n = 4u32
+    if Win.reg_read_number(HKCU, wide(key), wide(name), 0x10u32, 0, mut v, mut n) == 0i32 { v } else { normal }
+}
+
+/// `v` if it is one of the choices, else the normal value: the registry can hold anything.
+fn one_of(v: u32, choices: [u32], normal: u32) -> u32 {
+    for c in choices { if c == v { return v } }
+    normal
+}
+
+pub fn load_prefs() -> Prefs needs { Win } {
+    let t = read_number(PREFS_KEY, "Theme", 0).to_u64()
+    Prefs {
+        theme: if t < THEMES.len() { THEMES[t] } else { .System }
+        check_updates: read_number(PREFS_KEY, "CheckUpdates", 1) != 0u32
+        install_updates: read_number(PREFS_KEY, "InstallUpdates", 0) != 0u32
+        large_mb: one_of(read_number(PREFS_KEY, "LargeFileMB", 1024), LARGE_MB, 1024)
+        old_days: one_of(read_number(PREFS_KEY, "OldDownloadDays", 30), OLD_DAYS, 30)
+    }
+}
+
+pub fn save_prefs(p: Prefs) needs { Win } {
+    let key: u64 = 0
+    if Win.reg_create(HKCU, wide(PREFS_KEY), 0u32, 0, 0u32, 0xF003Fu32, 0, mut key, 0) != 0i32 { return }
+    let theme = 0u32
+    for i in 0..THEMES.len() { if THEMES[i] == p.theme { theme = i.to_u32() } }
+    for (name, value) in [("Theme", theme), ("CheckUpdates", if p.check_updates { 1u32 } else { 0u32 }), ("InstallUpdates", if p.install_updates { 1u32 } else { 0u32 }), ("LargeFileMB", p.large_mb), ("OldDownloadDays", p.old_days)] {
+        let v = value
+        let _ = Win.reg_number(key, wide(name), 0u32, 4u32, mut v, 4u32)
+    }
+    let _ = Win.reg_close(key)
+}
+
+/// The colours to draw with. "System" follows Windows' own light or dark setting.
+pub fn look_for(t: Theme) -> Look needs { Win } {
+    match t {
+        .Light => .Light,
+        .Dark => .Dark,
+        .Midnight => .Midnight,
+        .System => if read_number("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1) == 0u32 { .Dark } else { .Light },
+    }
+}
+
+/// A row of choices of which one is on.
+fn draw_choice(ui: Ui, c: Canvas, mut hits: Vec<Hit>, x: i32, y: i32, each: i32, names: [str], on: u64, act: Act) needs { Win } {
+    let n = names.len().to_i32()
+    let b = Box { x, y, w: each * n + c.px(6), h: c.px(32) }
+    c.panel(b, 8, PAGE, LINE)
+    for i in 0..names.len() {
+        let part = Box { x: x + c.px(3) + each * i.to_i32(), y: y + c.px(3), w: each, h: c.px(26) }
+        if i == on { c.panel(part, 6, WHITE, LINE) }
+        let hot = ui.hover.act == act && ui.hover.arg == i
+        let _ = c.text(names[i], part, ui.fonts[if i == on { F_BOLD } else { F_BODY }], if i == on || hot { INK } else { GREY }, T_CENTER)
+        hits.push(Hit { area: part, act, arg: i })
+    }
+}
+
+/// A setting that is on or off. Clicking anywhere on its line switches it.
+fn draw_switch(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box, title: str, note: str, on: bool, act: Act) needs { Win } {
+    if ui.hover.act == act { c.panel(Box { x: b.x - c.px(8), y: b.y - c.px(4), w: b.w + c.px(16), h: b.h + c.px(8) }, 7, 0xFFF8F8F9, 0) }
+    draw_label(ui, c, b, title, note, c.px(50))
+    let s = Box { x: b.x + b.w - c.px(38), y: b.y + c.px(8), w: c.px(36), h: c.px(20) }
+    c.panel(s, 10, if on { GREEN } else { 0xFFC4C4CCu32 }, 0)
+    c.panel(Box { x: if on { s.x + c.px(18) } else { s.x + c.px(2) }, y: s.y + c.px(2), w: c.px(16), h: c.px(16) }, 8, ALWAYS_WHITE, 0)
+    hits.push(Hit { area: b, act, arg: 0 })
+}
+
+fn draw_label(ui: Ui, c: Canvas, b: Box, title: str, note: str, keep: i32) needs { Win } {
+    let _ = c.text(title, Box { x: b.x, y: b.y, w: b.w - keep, h: c.px(20) }, ui.fonts[F_BOLD], INK, T_LEFT)
+    let _ = c.text(note, Box { x: b.x, y: b.y + c.px(19), w: b.w - keep, h: c.px(18) }, ui.fonts[F_SMALL], GREY, T_LEFT)
+}
+
+fn card(ui: Ui, c: Canvas, b: Box, title: str) needs { Win } {
+    c.panel(b, 10, WHITE, LINE)
+    let _ = c.text(title, Box { x: b.x + c.px(18), y: b.y + c.px(12), w: b.w - c.px(36), h: c.px(24) }, ui.fonts[F_TITLE], INK, T_LEFT)
+}
+
+pub fn draw_settings(ui: Ui, c: Canvas, mut hits: Vec<Hit>, b: Box) needs { Win } {
+    let gap = c.px(12)
+    let w = (b.w - gap) / 2
+    let left = b.x
+    let right = b.x + w + gap
+    let pad = c.px(18)
+    let line = c.px(38)
+    let p = ui.prefs
+
+    card(ui, c, Box { x: left, y: b.y, w, h: c.px(132) }, "Theme")
+    let _ = c.text("System follows the light or dark setting in Windows.", Box { x: left + pad, y: b.y + c.px(42), w: w - pad * 2, h: c.px(20) }, ui.fonts[F_SMALL], GREY, T_LEFT)
+    let at: u64 = 0
+    for i in 0..THEMES.len() { if THEMES[i] == p.theme { at = i } }
+    draw_choice(ui, c, mut hits, left + pad, b.y + c.px(78), std.num.min(c.px(88), (w - pad * 2 - c.px(6)) / 4), ["System", "Light", "Dark", "Midnight"], at, .SetTheme)
+
+    let y = b.y + c.px(132) + gap
+    card(ui, c, Box { x: left, y, w, h: c.px(218) }, "Scanning")
+    draw_label(ui, c, Box { x: left + pad, y: y + c.px(44), w: w - pad * 2, h: line }, "Large files", "List other files from this size. Used from the next scan on.", 0)
+    at = 0
+    for i in 0..LARGE_MB.len() { if LARGE_MB[i] == p.large_mb { at = i } }
+    draw_choice(ui, c, mut hits, left + pad, y + c.px(84), c.px(88), ["500 MB", "1 GB", "5 GB"], at, .SetLarge)
+    draw_label(ui, c, Box { x: left + pad, y: y + c.px(128), w: w - pad * 2, h: line }, "Old downloads", "List downloads that have not changed for this long.", 0)
+    at = 0
+    for i in 0..OLD_DAYS.len() { if OLD_DAYS[i] == p.old_days { at = i } }
+    draw_choice(ui, c, mut hits, left + pad, y + c.px(168), c.px(88), ["30 days", "90 days", "180 days"], at, .SetOld)
+
+    card(ui, c, Box { x: right, y: b.y, w, h: c.px(218) }, "Updates")
+    let inside = Box { x: right + pad, y: b.y + c.px(46), w: w - pad * 2, h: line }
+    draw_switch(ui, c, mut hits, inside, "Check for updates", "Ask GitHub for a newer version when the app starts.", p.check_updates, .AutoCheck)
+    draw_switch(ui, c, mut hits, Box { y: b.y + c.px(98), ..inside }, "Update automatically", if installed_here() { "Download it too, and install it when you close the app." } else { "Needs the installed app. This copy was not installed by Setup." }, p.install_updates, .AutoInstall)
+    let waiting = ui.up is .Checking | .Downloading
+    button(ui, c, mut hits, Box { x: right + pad, y: b.y + c.px(164), w: c.px(120), h: c.px(34) }, "Check now", .CheckNow, 0, false, !waiting && !ui.busy)
+    let _ = c.text(ui.up_note, Box { x: right + pad + c.px(132), y: b.y + c.px(164), w: w - pad * 2 - c.px(132), h: c.px(34) }, ui.fonts[F_SMALL], GREY, T_LEFT)
+
+    let y2 = b.y + c.px(218) + gap
+    card(ui, c, Box { x: right, y: y2, w, h: c.px(132) }, "About")
+    draw_label(ui, c, Box { x: right + pad, y: y2 + c.px(40), w: w - pad * 2, h: line }, "PC Cleanup $VERSION", "Free and open source.", 0)
+    button(ui, c, mut hits, Box { x: right + pad, y: y2 + c.px(84), w: c.px(140), h: c.px(34) }, "Open on GitHub", .Website, 0, false, true)
+}
